@@ -1,9 +1,9 @@
-"""Walk through four scenarios against a running API and print how each decision was made.
+"""Walk through five scenarios against a running API and print how each decision was made.
 
 Start the server, then run:
 
     python scripts/demo_walkthrough.py [--base-url http://127.0.0.1:8000] [--store S001]
-                                       [--scenario all|1|2|3|4] [--no-color]
+                                       [--scenario all|1|2|3|4|5] [--no-color]
 
 Scenarios:
 
@@ -11,6 +11,7 @@ Scenarios:
 2. The order approval flow: DRAFT -> RISK_CHECKED -> CONFIRMED.
 3. The 30-second duplicate-confirm guard.
 4. LLM replies blocked by the guardrail.
+5. Read and propose tools: a draft edited by conversation, applied only by a button.
 
 Nothing shown is canned. Every value printed comes from an API response, and
 every step compares the response with an expected value (PASS or FAIL). The
@@ -46,6 +47,7 @@ import httpx
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
 DEFAULT_STORE = "S001"
 HEADERS = {"X-User-Role": "store_owner", "X-User-Id": "demo-owner"}
+HQ_HEADERS = {"X-User-Role": "hq_admin", "X-User-Id": "demo-hq"}
 
 WIDTH = 100  # terminal columns; a Hangul syllable takes two
 LABEL_WIDTH = 12
@@ -207,15 +209,21 @@ class Api:
         session_id: str | None = None,
         page: str | None = None,
         mock_llm_reply: str | None = None,
+        draft_id: Any = None,
+        headers: dict[str, str] | None = None,
     ) -> Reply:
         body: dict[str, Any] = {"store_id": self.store, "message": message}
         if session_id:
             body["session_id"] = session_id
-        if page:
-            body["context"] = {"current_page": page}
+        context = {"current_page": page, "active_draft_id": draft_id}
+        if any(context.values()):
+            body["context"] = {key: value for key, value in context.items() if value}
         if mock_llm_reply is not None:
             body["debug"] = {"mock_llm_reply": mock_llm_reply}
-        return await self._send("POST", "/api/v1/chat", json=body)
+        return await self._send("POST", "/api/v1/chat", json=body, headers=headers)
+
+    async def pipeline(self) -> Reply:
+        return await self._send("GET", "/api/v1/meta/pipeline")
 
     async def options(self) -> Reply:
         return await self._send("GET", f"/api/v1/orders/{self.store}/options")
@@ -224,11 +232,17 @@ class Api:
         return await self._send("GET", f"/api/v1/orders/{self.store}")
 
     async def create_draft(
-        self, *, option_id: str | None = None, quantities: dict[str, int] | None = None
+        self,
+        *,
+        option_id: str | None = None,
+        quantities: dict[str, int] | None = None,
+        reference_date: Any = None,
     ) -> Reply:
         body: dict[str, Any] = {"store_id": self.store}
         if option_id is not None:
             body["option_id"] = option_id
+        if reference_date is not None:
+            body["reference_date"] = reference_date
         if quantities is not None:
             body["quantities"] = quantities
         return await self._send("POST", "/api/v1/orders/draft", json=body)
@@ -236,10 +250,15 @@ class Api:
     async def get_draft(self, draft_id: Any) -> Reply:
         return await self._send("GET", f"/api/v1/orders/draft/{draft_id}")
 
-    async def edit_draft(self, draft_id: Any, quantities: dict[str, int]) -> Reply:
-        return await self._send(
-            "PATCH", f"/api/v1/orders/draft/{draft_id}", json={"quantities": quantities}
-        )
+    async def edit_draft(
+        self, draft_id: Any, quantities: dict[str, int], *, expected_version: Any = None
+    ) -> Reply:
+        """Edit a draft; with ``expected_version`` the server refuses a stale edit (409)."""
+
+        body: dict[str, Any] = {"quantities": quantities}
+        if expected_version is not None:
+            body["expected_version"] = expected_version
+        return await self._send("PATCH", f"/api/v1/orders/draft/{draft_id}", json=body)
 
     async def check_risk(self, draft_id: Any) -> Reply:
         return await self._send("POST", f"/api/v1/orders/draft/{draft_id}/risk")
@@ -454,6 +473,7 @@ async def chat_step(
     if params:
         report.row("파라미터", ", ".join(f"{key}={show(value)}" for key, value in params.items()))
     report.row("source", reply.get("source"))
+    report.row("실행 방식", reply.get("execution_mode"))
     report.row("담당", reply.get("trace", "agent"))
     report.row("답변", str(reply.get("answer") or "").split("\n")[0])
 
@@ -1076,6 +1096,256 @@ async def scenario_llm_guardrail(client: httpx.AsyncClient, run: Run) -> None:
     )
 
 
+# ── scenario 5: tools, and a draft edited by conversation ────────────────
+
+WEEKEND_REQUEST = "주말 대비 추천해줘"
+EDIT_REQUEST = "소금빵과 크루아상 빼고 브라우니만 10개 줄여줘"
+RISK_FOLLOW_UP = "그럼 위험한 건 뭐야?"
+CROSS_DOMAIN_REQUEST = "지금 곧 품절될 것 중에 어제 많이 팔린 거 추가 발주안 만들어줘"
+ALL_STORES_REQUEST = "전체 점포 매출 비교해줘"
+HQ_ONLY_TOOLS = ("get_hq_summary", "get_hq_store_ranking")
+
+TOOL_STEPS = {
+    "5-1": "한 문장이 도구 두 개를 거쳐 발주안 제안이 된다 (초안은 만들지 않음)",
+    "5-2": "초안을 대화로 고치면 변경안(diff)만 돌아온다",
+    "5-3": "변경은 버튼이 보내는 PATCH 로만 적용되고, 오래된 변경안은 409",
+    "5-4": "후속 질문은 고친 뒤의 같은 초안으로 답한다",
+    "5-5": "재고 위험과 판매 순위를 한 턴에 조회해 교집합만 제안",
+    "5-6": "전 점포 도구는 본사 권한에만 제공된다",
+}
+
+
+def tool_names(reply: Reply) -> list[str]:
+    calls = reply.get("trace", "tool_calls")
+    return [show(dig(call, "tool")) for call in calls] if isinstance(calls, list) else []
+
+
+def action_of(reply: Reply, kind: str) -> dict[str, Any]:
+    """The first action of type ``kind`` in a chat reply, or an empty dict."""
+
+    actions = reply.get("actions")
+    for action in actions if isinstance(actions, list) else []:
+        if dig(action, "type") == kind:
+            return action
+    return {}
+
+
+def action_types(reply: Reply) -> str:
+    actions = reply.get("actions")
+    kinds = [show(dig(action, "type")) for action in actions] if isinstance(actions, list) else []
+    return ", ".join(kinds) or "없음"
+
+
+async def tool_chat(api: Api, report: Report, message: str, **options: Any) -> Reply:
+    """Send one message and print which path answered and every tool call it made."""
+
+    reply = await api.chat(message, **options)
+    report.row("질의", message)
+    if reply.status != 200:
+        report.row("HTTP", reply.http)
+    report.row("실행 방식", reply.get("execution_mode"))
+    lines = []
+    calls = reply.get("trace", "tool_calls")
+    for call in calls if isinstance(calls, list) else []:
+        line = f"{show(dig(call, 'order'))}. {show(dig(call, 'tool'))} {show(dig(call, 'status'))}"
+        detail = dig(call, "summary") if dig(call, "status") == "PASS" else dig(call, "reason")
+        lines.append(f"{line} - {printable(detail)}" if detail else line)
+    report.row("도구 호출", lines)
+    report.row("답변", str(reply.get("answer") or "").split("\n")[0])
+    report.row("액션", action_types(reply))
+    return reply
+
+
+def tool_checks(reply: Reply, tools: Sequence[str]) -> list[Check]:
+    return [
+        expect("HTTP", reply.status, 200),
+        expect("실행 방식", reply.get("execution_mode"), "tool_agent"),
+        expect("도구", " → ".join(tool_names(reply)), " → ".join(tools)),
+    ]
+
+
+def same_orders(before: Reply, after: Reply) -> Check:
+    """The store's orders, their statuses and their versions did not change in between."""
+
+    def rows(listing: Reply) -> list[tuple[Any, Any, Any]]:
+        orders = listing.get("orders")
+        return [
+            (dig(order, "draft_order_id"), dig(order, "status"), dig(order, "version"))
+            for order in (orders if isinstance(orders, list) else [])
+        ]
+
+    same = before.status == after.status == 200 and rows(before) == rows(after)
+    return Check("주문 목록", "질의 전과 같음", "질의 전과 같음" if same else "달라짐", same)
+
+
+async def scenario_tool_agent(client: httpx.AsyncClient, run: Run) -> None:
+    """Tools read and propose; an order changes only through the request a button sends."""
+
+    api, report = Api(client, run.store), run.report
+    report.scenario(
+        5,
+        "도구 호출과 대화형 초안 수정",
+        "복합 질의와 초안 수정은 Read/Propose 도구를 거칩니다. 도구는 조회하고 제안할 뿐이며, "
+        "주문은 사용자가 버튼을 눌러 보내는 별도 요청으로만 바뀝니다. 이 시나리오의 도구 순서는 "
+        "LLM_MODE=mock 의 고정 패턴 플래너가 정한 것이고, 조회 결과는 실제 DB 값입니다.",
+    )
+    planner = (await api.pipeline()).get("tool_agent", "planner")
+    if planner != "mock":
+        reason = (
+            f"서버의 도구 플래너가 {show(planner)} 입니다. 모델이 도구를 고르는 구성에는 "
+            "고정 기대값이 없어 건너뜁니다."
+        )
+        for number, title in TOOL_STEPS.items():
+            report.skip(number, title, reason)
+        return
+
+    report.step("5-1", TOOL_STEPS["5-1"])
+    before = await api.orders()
+    proposal = await tool_chat(api, report, WEEKEND_REQUEST)
+    create = action_of(proposal, "create_draft")
+    quantities = create.get("quantities")
+    quantities = quantities if isinstance(quantities, dict) else {}
+    report.row(
+        "제안 내용",
+        f"기준일 {show(create.get('reference_date'))}, 품목 {len(quantities)}개, "
+        f"합계 {count(sum(quantities.values()) if quantities else None)}",
+    )
+    report.verdict(
+        [
+            *tool_checks(proposal, ["get_order_options", "propose_order_draft"]),
+            expect("액션", action_types(proposal), "create_draft"),
+            same_orders(before, await api.orders()),
+        ]
+    )
+
+    report.step("5-2", TOOL_STEPS["5-2"])
+    draft = await api.create_draft(
+        quantities=quantities or None, reference_date=create.get("reference_date")
+    )
+    draft_id = draft.get("draft_order_id")
+    session_id = proposal.get("session_id")
+    report.row("버튼 요청", "POST /api/v1/orders/draft (5-1 의 create_draft 액션 그대로)")
+    report.row(
+        "초안",
+        f"HTTP {draft.http}, {show(draft.get('status'))}, 버전 {show(draft.get('version'))}, "
+        f"수량 {count(draft.get('total_quantity'))}",
+    )
+    before = await api.orders()
+    edit = await tool_chat(api, report, EDIT_REQUEST, session_id=session_id, draft_id=draft_id)
+    patch = action_of(edit, "apply_draft_patch")
+    changes = patch.get("changes")
+    report.row(
+        "변경안",
+        [
+            f"{show(dig(change, 'name'))} {show(dig(change, 'before'))}개 → "
+            f"{show(dig(change, 'after'))}개 ({show(dig(change, 'delta'))})"
+            for change in (changes if isinstance(changes, list) else [])
+        ],
+    )
+    report.row(
+        "합계, 위험",
+        f"수량 {show(patch.get('before_total_quantity'))}개 → "
+        f"{show(patch.get('after_total_quantity'))}개, 예상 위험 "
+        f"{show(dig(patch, 'risk_before', 'level'))} → {show(dig(patch, 'risk_after', 'level'))}",
+    )
+    unapplied = await api.get_draft(draft_id)
+    report.row(
+        "적용 전 초안",
+        f"버전 {show(unapplied.get('version'))}, 수량 {count(unapplied.get('total_quantity'))}",
+    )
+    report.verdict(
+        [
+            expect("초안 생성", draft.status, 201),
+            *tool_checks(edit, ["get_active_draft", "resolve_products", "propose_draft_patch"]),
+            expect("액션", action_types(edit), "apply_draft_patch"),
+            expect("변경안 기준 버전", patch.get("expected_version"), 1),
+            expect("초안 버전", unapplied.get("version"), 1),
+            expect("초안 수량", unapplied.get("total_quantity"), draft.get("total_quantity")),
+            same_orders(before, await api.orders()),
+        ]
+    )
+
+    report.step("5-3", TOOL_STEPS["5-3"])
+    changed = patch.get("quantities")
+    changed = changed if isinstance(changed, dict) else {}
+    version = patch.get("expected_version")
+    applied = await api.edit_draft(draft_id, changed, expected_version=version)
+    stale = await api.edit_draft(draft_id, changed, expected_version=version)
+    report.row("버튼 요청", f"PATCH /api/v1/orders/draft/{{id}} (expected_version={show(version)})")
+    report.row(
+        "적용",
+        f"HTTP {applied.http}, 버전 {show(applied.get('version'))}, "
+        f"수량 {count(applied.get('total_quantity'))}",
+    )
+    report.row(
+        "재전송",
+        f"HTTP {stale.http}, 현재 버전 {show(stale.get('detail', 'current_version'))}",
+    )
+    report.verdict(
+        [
+            expect("적용", applied.status, 200),
+            expect("버전", applied.get("version"), 2),
+            expect("수량", applied.get("total_quantity"), patch.get("after_total_quantity")),
+            expect("재전송", stale.status, 409),
+            expect("사유", stale.get("detail", "code"), "version_conflict"),
+        ]
+    )
+
+    report.step("5-4", TOOL_STEPS["5-4"])
+    before = await api.orders()
+    risk = await tool_chat(api, report, RISK_FOLLOW_UP, session_id=session_id, draft_id=draft_id)
+    answer = str(risk.get("answer") or "")
+    named = [
+        show(dig(item, "name"))
+        for item in (dig(patch, "risk_after", "items") or [])
+        if show(dig(item, "name")) in answer
+    ]
+    report.row("언급 품목", ", ".join(named) or "-")
+    report.verdict(
+        [
+            *tool_checks(risk, ["get_active_draft"]),
+            expect("sub_intent", risk.get("sub_intent"), "ORDER_DRAFT_RISK"),
+            Check(
+                "기준 초안", "버전 2", "버전 2" if "버전 2" in answer else "-", "버전 2" in answer
+            ),
+            expect("위험 품목 수", len(named), len(dig(patch, "risk_after", "items") or [])),
+            same_orders(before, await api.orders()),
+        ]
+    )
+
+    report.step("5-5", TOOL_STEPS["5-5"])
+    before = await api.orders()
+    cross = await tool_chat(api, report, CROSS_DOMAIN_REQUEST)
+    report.verdict(
+        [
+            *tool_checks(
+                cross, ["get_inventory_cover", "get_product_ranking", "propose_order_draft"]
+            ),
+            same_orders(before, await api.orders()),
+        ]
+    )
+
+    report.step("5-6", TOOL_STEPS["5-6"])
+    owner = await tool_chat(api, report, ALL_STORES_REQUEST)
+    notices = owner.get("trace", "ignored_params")
+    notices = notices if isinstance(notices, list) else []
+    report.row("점주 안내", [show(dig(notice, "reason")) for notice in notices])
+    report.row("요청 헤더", ", ".join(f"{key}: {value}" for key, value in HQ_HEADERS.items()))
+    head_office = await tool_chat(api, report, ALL_STORES_REQUEST, headers=HQ_HEADERS)
+    owner_hq_calls = [name for name in tool_names(owner) if name in HQ_ONLY_TOOLS]
+    report.verdict(
+        [
+            *tool_checks(owner, ["get_sales_comparison"]),
+            expect("점주의 본사 도구 호출", len(owner_hq_calls), 0),
+            expect(
+                "범위 안내", ", ".join(show(dig(notice, "value")) for notice in notices), "전 점포"
+            ),
+            expect("본사 HTTP", head_office.status, 200),
+            expect("본사 도구", " → ".join(tool_names(head_office)), " → ".join(HQ_ONLY_TOOLS)),
+        ]
+    )
+
+
 # ── runner ───────────────────────────────────────────────────────────────
 
 SCENARIOS: dict[int, Scenario] = {
@@ -1083,6 +1353,7 @@ SCENARIOS: dict[int, Scenario] = {
     2: scenario_order_approval,
     3: scenario_duplicate_guard,
     4: scenario_llm_guardrail,
+    5: scenario_tool_agent,
 }
 
 

@@ -12,7 +12,7 @@ import pytest
 from scripts import demo_walkthrough as demo
 from tests.conftest import STORE, http_client, running_app
 
-STEPS = {1: 6, 2: 7, 3: 4, 4: 6}
+STEPS = {1: 6, 2: 7, 3: 4, 4: 6, 5: 6}
 ALL_STEPS = sum(STEPS.values())
 # Steps that need DEMO_TOOLS=true and LLM_MODE=mock: 3-4 and 4-2 to 4-5.
 DEMO_ONLY_STEPS = 5
@@ -31,7 +31,7 @@ def results(report: demo.Report) -> tuple[int, int, int]:
 # ── every scenario passes against the real API ───────────────────────────
 
 
-async def test_all_four_scenarios_pass(client):
+async def test_all_five_scenarios_pass(client):
     report, text = await walk(client)
     assert results(report) == (ALL_STEPS, 0, 0), text
     assert report.exit_code == 0
@@ -107,10 +107,24 @@ async def test_the_output_shows_the_decision_path(client):
         "BLOCK, 사유 not_json_object",
         "FALLBACK match(기본값 -> FAQ)",
         "DROP TABLE orders",
+        # scenario 5: which tools ran, what they proposed, and what only a button changed
+        "1. get_order_options PASS",
+        "3. propose_draft_patch PASS",
+        "브라우니 76개 → 66개 (-10)",
+        "소금빵 67개 → 0개 (-67)",
+        "예상 위험 LOW → HIGH",
+        "HTTP 409 version_conflict",
+        "1. get_active_draft PASS - v2 DRAFT",
+        "get_inventory_cover → get_product_ranking → propose_order_draft",
+        "전 점포 비교는 본사 권한에서만 조회할 수 있어",
+        "X-User-Role: hq_admin",
+        "2. get_hq_store_ranking PASS",
     ]:
         assert marker in text, marker
     for source in ["RULE", "CONTEXT", "SESSION", "LLM", "FALLBACK"]:
         assert any(line.split() == ["source", source] for line in text.splitlines()), source
+    for mode in ["fast_path", "tool_agent", "legacy_classifier", "fallback"]:
+        assert any(line.split() == ["실행", "방식", mode] for line in text.splitlines()), mode
     assert text.count("PASS") >= ALL_STEPS
     assert "FAIL  " not in text
 
@@ -163,6 +177,37 @@ async def test_a_live_llm_server_skips_scripted_replies_and_a_mismatch_fails_the
     assert "FAIL  source: 기대 LLM, 실제 FALLBACK" in text
     assert "FAIL 1" in text.splitlines()[-1]
     assert "실패한 단계가 있습니다" in text.splitlines()[-1]
+
+
+async def test_tool_steps_are_skipped_when_a_model_picks_the_tools(database_url, clock):
+    """With a live planner the tool order is the model's, so there is nothing fixed to check."""
+
+    asked = []
+
+    def model(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        return httpx.Response(503)
+
+    overrides = {"LLM_MODE": "live", "LLM_ALLOW_EMPTY_API_KEY": True}
+    transport = httpx.MockTransport(model)
+    async with running_app(database_url, clock, llm_transport=transport, **overrides) as app:
+        async with http_client(app) as client:
+            report, text = await walk(client, scenarios=(5,))
+    assert results(report) == (0, 0, STEPS[5]), text
+    assert text.count("SKIP  서버의 도구 플래너가 live 입니다") == STEPS[5]
+    assert asked == []
+
+
+async def test_the_tool_scenario_leaves_one_unconfirmed_draft(client):
+    """Its chat turns change nothing; its two button requests make one draft and edit it once."""
+
+    listing = await client.get(f"/api/v1/orders/{STORE}", headers=demo.HEADERS)
+    before = {order["draft_order_id"] for order in listing.json()["orders"]}
+    report, text = await walk(client, scenarios=(5,))
+    assert results(report) == (STEPS[5], 0, 0), text
+    listing = await client.get(f"/api/v1/orders/{STORE}", headers=demo.HEADERS)
+    added = [o for o in listing.json()["orders"] if o["draft_order_id"] not in before]
+    assert [(order["status"], order["version"]) for order in added] == [("DRAFT", 2)]
 
 
 async def test_an_unknown_store_fails_every_step_without_crashing(client):
@@ -223,7 +268,7 @@ def test_command_line_defaults_and_options():
         True,
     )
     with pytest.raises(SystemExit):
-        demo.parse_args(["--scenario", "5"])
+        demo.parse_args(["--scenario", "6"])
 
 
 def test_requests_carry_the_demo_owner_headers():
