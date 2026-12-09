@@ -119,3 +119,8 @@ async def latest_confirmed_at(session: AsyncSession) -> dict[str, datetime]:
         .group_by(Order.store_id)
     )
     return {store_id: at for store_id, at in (await session.execute(statement)).all() if at}
+
+
+async def product_names_by_id(session: AsyncSession, product_ids: set[str]) -> dict[str, str]:
+    statement = select(Product.id, Product.name).where(Product.id.in_(product_ids))
+    return {product_id: name for product_id, name in await session.execute(statement)}

@@ -192,23 +192,41 @@ async def test_no_utterance_changes_an_order_even_with_a_confirmable_draft_open(
         "그렇게 해줘",
         "브라우니만 10개 줄여줘",
         "발주해",
+        # Requests the tool agent plans: draft edits, compound and new lookups.
+        "주말 대비 추천해줘",
+        "소금빵과 크루아상 빼고 브라우니만 10개 줄여줘",
+        "그럼 위험한 건 뭐야?",
+        "품절 위험 품목만 안전 범위로 맞춰줘",
+        "초안에서 마들렌 30개로 맞춰줘",
+        "지금 곧 품절될 것 중에 어제 많이 팔린 거 추가 발주안 만들어줘",
+        "지난주 화요일 주문에서 소금빵이랑 크루아상 빼고, 프로모션 영향도 알려줘",
+        "전체 점포 매출 비교해줘",
+        "전주 대비 폐기량 알려줘",
+        "제일 안 팔리는 메뉴 알려줘",
+        "잘 나가는 빵 뭐야?",
     ]
     context = {"current_page": "orders", "active_draft_id": draft_id}
 
     before = await snapshot()
     session_id = None
+    modes = set()
     for utterance in utterances:
         extra = {"context": context}
         if session_id:
             extra["session_id"] = session_id
         body = await ask(client, utterance, **extra)
         session_id = body["session_id"]
+        # Every action is something the UI may offer next. A patch proposal is one of
+        # them: applying it is a separate request the user has to make.
         assert {action["type"] for action in body["actions"]} <= {
             "create_draft",
             "open_order_options",
             "open_order_draft",
+            "apply_draft_patch",
         }
+        modes.add(body["execution_mode"])
     assert await snapshot() == before
+    assert {"fast_path", "tool_agent"} <= modes
 
 
 # ── LLM stage and guardrail ──────────────────────────────────────────────

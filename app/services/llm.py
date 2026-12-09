@@ -42,6 +42,17 @@ class LLMGatewayError(RuntimeError):
     """
 
 
+class LLMTimeout(LLMGatewayError):
+    """The upstream did not answer in time, after the one retry."""
+
+
+class ToolsUnsupported(LLMGatewayError):
+    """The endpoint rejected a request that carried ``tools`` (HTTP 400).
+
+    The caller then classifies the query the older way, with one guarded JSON reply.
+    """
+
+
 # Per-request scripted reply for the mock gateway. The chat endpoint sets it
 # when a demo request asks for a specific (possibly malformed) LLM output.
 mock_reply_override: ContextVar[str | None] = ContextVar("mock_reply_override", default=None)
@@ -89,7 +100,9 @@ class MockLLMGateway:
         # Recent calls only: the gateway lives as long as the process.
         self.calls: deque[LLMCall] = deque(maxlen=200)
 
-    async def complete(self, *, purpose: str, system_prompt: str, user_prompt: str) -> str:
+    async def complete(
+        self, *, purpose: str, system_prompt: str, user_prompt: str, json_mode: bool = True
+    ) -> str:
         call = LLMCall(purpose, system_prompt, user_prompt)
         self.calls.append(call)
         override = mock_reply_override.get()
@@ -102,8 +115,8 @@ class MockLLMGateway:
         """Nothing to release; present for interface parity."""
 
 
-def _extract_content(response: httpx.Response) -> str:
-    """Pull ``choices[0].message.content`` as a string or raise a clean error."""
+def _extract_message(response: httpx.Response) -> dict[str, Any]:
+    """Unwrap the first assistant message without exposing upstream error details."""
 
     try:
         body = response.json()
@@ -120,10 +133,25 @@ def _extract_content(response: httpx.Response) -> str:
     message = first.get("message")
     if not isinstance(message, dict):
         raise LLMGatewayError("LLM upstream returned invalid choice message")
-    content = message.get("content")
-    if not isinstance(content, str):
-        raise LLMGatewayError("LLM upstream returned non-text content")
-    return content
+    return message
+
+
+def _parse_tool_call(call: Any) -> dict[str, Any]:
+    if not isinstance(call, dict) or call.get("type", "function") != "function":
+        raise LLMGatewayError("LLM upstream returned invalid tool call")
+    call_id = call.get("id")
+    function = call.get("function")
+    if not isinstance(call_id, str) or not call_id or not isinstance(function, dict):
+        raise LLMGatewayError("LLM upstream returned invalid tool call")
+    name = function.get("name")
+    raw = function.get("arguments")
+    if not isinstance(name, str) or not name or not isinstance(raw, str):
+        raise LLMGatewayError("LLM upstream returned invalid function")
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, RecursionError):
+        parsed = None
+    return {"id": call_id, "name": name, "arguments": parsed if isinstance(parsed, dict) else raw}
 
 
 class OpenAICompatGateway:
@@ -167,45 +195,69 @@ class OpenAICompatGateway:
         self._failure_backoff_seconds = failure_backoff_seconds
         self._unavailable_until = 0.0
 
-    def _build_payload(
-        self, *, system_prompt: str, user_prompt: str, include_response_format: bool
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": 0,
-            "max_tokens": self.max_tokens,
-        }
-        if include_response_format:
-            payload["response_format"] = {"type": "json_object"}
-        return payload
-
     def _start_backoff(self) -> None:
         # Fail fast for a while instead of making every request wait on a dead upstream.
         self._unavailable_until = monotonic() + self._failure_backoff_seconds
 
-    async def complete(self, *, purpose: str, system_prompt: str, user_prompt: str) -> str:
-        """Return the assistant message text. Raises on any upstream failure."""
+    async def complete(
+        self, *, purpose: str, system_prompt: str, user_prompt: str, json_mode: bool = True
+    ) -> str:
+        """Return the assistant message text. Raises on any upstream failure.
 
+        ``json_mode=False`` asks for plain text: no ``response_format`` is sent.
+        """
+
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        options = {}
+        if json_mode and self.response_format == "json_object":
+            options["response_format"] = {"type": "json_object"}
+        message = await self._request_message(messages, **options)
+        content = message.get("content")
+        if not isinstance(content, str):
+            raise LLMGatewayError("LLM upstream returned non-text content")
+        self._unavailable_until = 0.0
+        return content
+
+    async def complete_with_tools(
+        self, *, purpose: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Return assistant text and proposed calls, retaining malformed argument strings."""
+
+        message = await self._request_message(messages, tools=tools, tool_choice="auto")
+        content = message.get("content")
+        if content is not None and not isinstance(content, str):
+            raise LLMGatewayError("LLM upstream returned non-text content")
+        calls = message.get("tool_calls")
+        if calls is None:
+            calls = []
+        elif not isinstance(calls, list):
+            raise LLMGatewayError("LLM upstream returned invalid tool calls")
+        result = {"content": content, "tool_calls": [_parse_tool_call(call) for call in calls]}
+        self._unavailable_until = 0.0
+        return result
+
+    async def _request_message(
+        self, messages: list[dict[str, Any]], **options: Any
+    ) -> dict[str, Any]:
         if not self.enabled:
             raise LLMGatewayError("OPENAI_API_KEY is not configured")
         if monotonic() < self._unavailable_until:
             raise LLMGatewayError("LLM upstream temporarily unavailable (backing off)")
 
-        use_response_format = self.response_format == "json_object"
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0,
+            "max_tokens": self.max_tokens,
+            **options,
+        }
         retried_transient = False
-        retried_without_format = False
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
         while True:
-            payload = self._build_payload(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                include_response_format=use_response_format,
-            )
             try:
                 response = await self._client.post(
                     "/chat/completions",
@@ -217,7 +269,7 @@ class OpenAICompatGateway:
                     retried_transient = True
                     continue
                 self._start_backoff()
-                raise LLMGatewayError("LLM upstream request timed out") from None
+                raise LLMTimeout("LLM upstream request timed out") from None
             except httpx.HTTPError:
                 if not retried_transient:
                     retried_transient = True
@@ -226,9 +278,10 @@ class OpenAICompatGateway:
                 raise LLMGatewayError("LLM upstream request failed") from None
 
             status = response.status_code
-            if status == 400 and use_response_format and not retried_without_format:
-                use_response_format = False
-                retried_without_format = True
+            if status == 400 and "tools" in payload:
+                raise ToolsUnsupported("LLM upstream rejected tool calling (HTTP 400)")
+            if status == 400 and "response_format" in payload:
+                del payload["response_format"]
                 continue
             if status == 429:
                 if not retried_transient:
@@ -245,16 +298,19 @@ class OpenAICompatGateway:
                 # 4xx client errors do not trip the global circuit breaker.
                 raise LLMGatewayError(f"LLM upstream returned HTTP {status}")
 
-            content = _extract_content(response)
-            self._unavailable_until = 0.0
-            return content
+            return _extract_message(response)
 
     async def close(self) -> None:
         await self._client.aclose()
 
 
-def build_llm_gateway(settings: Settings) -> MockLLMGateway | OpenAICompatGateway:
-    """Return the gateway selected by ``LLM_MODE`` (``mock`` or ``live``)."""
+def build_llm_gateway(
+    settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None
+) -> MockLLMGateway | OpenAICompatGateway:
+    """Return the gateway selected by ``LLM_MODE`` (``mock`` or ``live``).
+
+    ``transport`` replaces the network of a live gateway; tests pass a scripted one.
+    """
 
     mode = settings.llm_mode.strip().lower()
     if mode == "mock":
@@ -268,6 +324,7 @@ def build_llm_gateway(settings: Settings) -> MockLLMGateway | OpenAICompatGatewa
             allow_empty_api_key=settings.llm_allow_empty_api_key,
             response_format=settings.llm_response_format,
             max_tokens=settings.llm_max_tokens,
+            transport=transport,
         )
         if not gateway.enabled:
             logger.warning(

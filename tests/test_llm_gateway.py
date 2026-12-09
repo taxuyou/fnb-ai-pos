@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import asynccontextmanager
 
 import httpx
 import pytest
@@ -13,6 +14,7 @@ from app.services.llm import (
     LLMGatewayError,
     MockLLMGateway,
     OpenAICompatGateway,
+    ToolsUnsupported,
     build_llm_gateway,
 )
 
@@ -410,3 +412,169 @@ def test_build_llm_gateway_wires_new_settings():
             model="m",
             response_format="xml",
         )
+
+
+_MESSAGES = [{"role": "user", "content": "매출을 조회해 주세요."}]
+_TOOLS = [{"type": "function", "function": {"name": "get_sales_comparison"}}]
+
+
+async def _tool_call(gateway):
+    return await gateway.complete_with_tools(
+        purpose="tool_planning", messages=_MESSAGES, tools=_TOOLS
+    )
+
+
+@asynccontextmanager
+async def _scripted_gateway(*responses, bearer=FAKE_BEARER, allow_empty=False):
+    requests = []
+    replies = iter(responses)
+
+    def handler(request):
+        requests.append(request)
+        response = next(replies)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    gateway = OpenAICompatGateway(
+        api_key=bearer,
+        base_url=BASE_URL,
+        model="local-model",
+        max_tokens=256,
+        allow_empty_api_key=allow_empty,
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        yield gateway, requests
+    finally:
+        await gateway.close()
+
+
+def _tool_response(message):
+    return httpx.Response(200, json={"choices": [{"message": message}]})
+
+
+@pytest.mark.parametrize("bearer", [FAKE_BEARER, ""])
+async def test_tools_request_headers_and_parsed_arguments(bearer):
+    raw = ['{"limit": 2}', '{"limit":', "[1, 2]", "null"]
+    calls = [
+        {
+            "id": str(i),
+            "type": "function",
+            "function": {"name": "get_sales_comparison", "arguments": value},
+        }
+        for i, value in enumerate(raw)
+    ]
+    async with _scripted_gateway(
+        _tool_response({"tool_calls": calls}), bearer=bearer, allow_empty=True
+    ) as (gateway, requests):
+        reply = await _tool_call(gateway)
+    (request,) = requests
+    assert request.url.path == "/v1/chat/completions"
+    assert request.headers.get("authorization") == (f"Bearer {bearer}" if bearer else None)
+    assert json.loads(request.content) == {
+        "model": "local-model",
+        "messages": _MESSAGES,
+        "tools": _TOOLS,
+        "tool_choice": "auto",
+        "temperature": 0,
+        "max_tokens": 256,
+    }
+    assert reply == {
+        "content": None,
+        "tool_calls": [
+            {"id": str(i), "name": "get_sales_comparison", "arguments": args}
+            for i, args in enumerate([{"limit": 2}, *raw[1:]])
+        ],
+    }
+
+
+async def test_tools_disabled_without_key():
+    async with _scripted_gateway(bearer="") as (gateway, requests):
+        with pytest.raises(LLMGatewayError):
+            await _tool_call(gateway)
+        assert requests == []
+
+
+async def test_tools_429_retries_once_per_call_without_backoff():
+    limited = httpx.Response(429)
+    done = _tool_response({"content": "완료"})
+    async with _scripted_gateway(limited, done, limited, limited, done) as (gateway, requests):
+        assert await _tool_call(gateway) == {"content": "완료", "tool_calls": []}
+        with pytest.raises(LLMGatewayError, match="429"):
+            await _tool_call(gateway)
+        assert len(requests) == 4
+        assert (await _tool_call(gateway))["content"] == "완료"
+        assert len(requests) == 5
+
+
+@pytest.mark.parametrize(
+    "failure", [httpx.Response(503, text=FAKE_BEARER), httpx.ConnectError(BASE_URL)]
+)
+async def test_tools_transient_failure_retries_and_shares_backoff(failure):
+    async with _scripted_gateway(failure, failure) as (gateway, requests):
+        with pytest.raises(LLMGatewayError) as error:
+            await _tool_call(gateway)
+        assert BASE_URL not in str(error.value)
+        assert FAKE_BEARER not in str(error.value)
+        with pytest.raises(LLMGatewayError, match="backing off"):
+            await _call(gateway)
+        assert len(requests) == 2
+
+
+@pytest.mark.parametrize(
+    ("status", "error_type"), [(400, ToolsUnsupported), (401, LLMGatewayError)]
+)
+async def test_tools_client_error_does_not_backoff(status, error_type):
+    failure = httpx.Response(status, text=f"{BASE_URL} {FAKE_BEARER}")
+    async with _scripted_gateway(failure, _tool_response({"content": "완료"})) as (
+        gateway,
+        requests,
+    ):
+        with pytest.raises(error_type) as error:
+            await _tool_call(gateway)
+        assert type(error.value) is error_type
+        assert FAKE_BEARER not in str(error.value)
+        assert BASE_URL not in str(error.value)
+        assert await _call(gateway) == "완료"
+        assert len(requests) == 2
+        assert "tools" not in json.loads(requests[-1].content)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(200, text=FAKE_BEARER),
+        httpx.Response(200, json={"choices": []}),
+        _tool_response({"content": {}}),
+        _tool_response({"tool_calls": {}}),
+        _tool_response({"tool_calls": [None]}),
+        _tool_response({"tool_calls": [{}]}),
+        _tool_response({"tool_calls": [{"id": "1", "function": {"name": 3, "arguments": "{}"}}]}),
+        _tool_response(
+            {
+                "tool_calls": [
+                    {"id": "1", "function": {"name": "get_sales_comparison", "arguments": {}}}
+                ]
+            }
+        ),
+    ],
+)
+async def test_tools_rejects_malformed_message_without_leaking_response(response):
+    async with _scripted_gateway(response) as (gateway, requests):
+        with pytest.raises(LLMGatewayError) as error:
+            await _tool_call(gateway)
+        assert BASE_URL not in str(error.value)
+        assert FAKE_BEARER not in str(error.value)
+        assert len(requests) == 1
+
+
+async def test_plain_text_complete_omits_configured_response_format():
+    async with _scripted_gateway(_tool_response({"content": "요약입니다."})) as (gateway, requests):
+        assert (
+            await gateway.complete(
+                purpose="summary", system_prompt="요약", user_prompt="매출", json_mode=False
+            )
+            == "요약입니다."
+        )
+        assert "response_format" not in json.loads(requests[0].content)

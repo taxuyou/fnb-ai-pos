@@ -81,8 +81,17 @@ async def database_url(tmp_path, sqlite_template) -> str:
 
 
 @asynccontextmanager
-async def running_app(database_url: str, clock: FakeClock, **overrides) -> AsyncIterator[FastAPI]:
-    """Start the app on a seeded database and put the duplicate guard on a fake clock."""
+async def running_app(
+    database_url: str,
+    clock: FakeClock,
+    *,
+    llm_transport: httpx.AsyncBaseTransport | None = None,
+    **overrides,
+) -> AsyncIterator[FastAPI]:
+    """Start the app on a seeded database and put the duplicate guard on a fake clock.
+
+    ``llm_transport`` scripts the model endpoint of a ``LLM_MODE=live`` app.
+    """
 
     values = {
         "DATABASE_URL": database_url,
@@ -92,7 +101,7 @@ async def running_app(database_url: str, clock: FakeClock, **overrides) -> Async
         **overrides,
     }
     settings = Settings(_env_file=None, **values)
-    app = create_app(settings)
+    app = create_app(settings, llm_transport=llm_transport)
     async with app.router.lifespan_context(app):
         app.state.approval.guard = DuplicateConfirmGuard(
             ttl_seconds=settings.confirm_dedup_ttl_seconds, clock=clock

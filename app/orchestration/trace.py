@@ -27,6 +27,14 @@ class DecisionTrace:
     active_draft_id: str | None = None
     # Conditions that were recognised but not applied (see ``AgentReply.ignored_params``).
     ignored_params: list[dict[str, Any]] = field(default_factory=list)
+    # How the answer was produced: fast_path (SESSION, RULE or CONTEXT decided),
+    # tool_agent, legacy_classifier (the guarded LLM classification) or fallback.
+    mode: str | None = None
+    # tool_agent only: every attempted tool call in order, and how the turn ended.
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    tool_agent: dict[str, Any] | None = None
+    # The optional grounded summary: whether it was used or why it was not.
+    nlg: dict[str, Any] | None = None
 
     def step(self, stage: str, outcome: str, detail: str = "") -> None:
         """Append one classification stage: ``outcome`` is match, skip or block."""
@@ -48,6 +56,10 @@ class DecisionTrace:
             "active_draft_id": self.active_draft_id,
             "agent": self.agent,
             "ignored_params": self.ignored_params,
+            "mode": self.mode,
+            "tool_calls": self.tool_calls,
+            "tool_agent": self.tool_agent,
+            "nlg": self.nlg,
         }
 
 
@@ -56,7 +68,7 @@ class IntentResult:
     """Classifier output: the intent, where it came from, and the trace."""
 
     intent: str
-    source: str  # RULE | SESSION | CONTEXT | LLM | FALLBACK
+    source: str  # RULE | SESSION | CONTEXT | LLM | FALLBACK | TOOL_AGENT
     sub_intent: str | None = None
     params: dict[str, Any] = field(default_factory=dict)
     resolved_query: str = ""

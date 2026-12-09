@@ -29,6 +29,9 @@ class Settings(BaseSettings):
     llm_allow_empty_api_key: bool = Field(default=False, alias="LLM_ALLOW_EMPTY_API_KEY")
     llm_response_format: str = Field(default="json_object", alias="LLM_RESPONSE_FORMAT")
     llm_max_tokens: int = Field(default=384, ge=1, alias="LLM_MAX_TOKENS")
+    # live only: let the model write a short summary of the tool results. Every
+    # figure in it is checked against those results; off means the fixed wording.
+    llm_enable_nlg_summary: bool = Field(default=False, alias="LLM_ENABLE_NLG_SUMMARY")
 
     # Window in which a repeated confirmation of the same order plan is a duplicate.
     confirm_dedup_ttl_seconds: float = Field(default=30.0, alias="CONFIRM_DEDUP_TTL_SECONDS")

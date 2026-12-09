@@ -47,7 +47,7 @@ class ChatRequest(BaseModel):
 @router.post("/chat")
 async def chat(
     body: ChatRequest,
-    _actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(get_actor),
     settings: Settings = Depends(get_settings),
     agent_router: AgentRouter = Depends(get_agent_router),
     session: AsyncSession = Depends(get_session),
@@ -78,6 +78,7 @@ async def chat(
             message=body.message.strip(),
             session_id=session_id,
             context=body.context.model_dump(exclude_unset=True) if body.context else None,
+            role=actor.role,
         )
     finally:
         if override_token is not None:

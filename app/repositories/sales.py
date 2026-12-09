@@ -243,3 +243,50 @@ async def holiday_period(session: AsyncSession, name: str, before: date) -> Sale
         .order_by(SalesEvent.start_date.desc())
         .limit(1)
     )
+
+
+@dataclass(frozen=True)
+class ProductTotals:
+    product_id: str
+    name: str
+    category: str
+    sold_qty: int
+    sales_amount: int
+    waste_qty: int
+
+
+async def product_totals(
+    session: AsyncSession, store_id: str, start: date, end: date
+) -> dict[str, ProductTotals]:
+    """Aggregate only recorded products, so missing history is distinguishable from zero."""
+
+    statement = (
+        select(
+            Product.id,
+            Product.name,
+            Product.category,
+            func.sum(DailyProductSales.sold_qty),
+            func.sum(DailyProductSales.sales_amount),
+            func.sum(DailyProductSales.waste_qty),
+        )
+        .join(DailyProductSales, DailyProductSales.product_id == Product.id)
+        .where(
+            DailyProductSales.store_id == store_id, DailyProductSales.biz_date.between(start, end)
+        )
+        .group_by(Product.id, Product.name, Product.category)
+    )
+    return {row[0]: ProductTotals(*row) for row in await session.execute(statement)}
+
+
+async def stockout_names_on(session: AsyncSession, store_id: str, day: date) -> list[str]:
+    statement = (
+        select(Product.name)
+        .join(DailyProductSales, DailyProductSales.product_id == Product.id)
+        .where(
+            DailyProductSales.store_id == store_id,
+            DailyProductSales.biz_date == day,
+            DailyProductSales.stockout_minutes > 0,
+        )
+        .order_by(Product.id)
+    )
+    return list(await session.scalars(statement))

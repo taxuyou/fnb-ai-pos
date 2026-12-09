@@ -17,6 +17,7 @@ took can be read back from the response.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from time import perf_counter
@@ -58,6 +59,14 @@ class ClassifyRequest:
     active_draft: dict[str, Any] | None = None
 
 
+@dataclass
+class ClassificationRun:
+    """One classification in progress: the request and the trace being written."""
+
+    request: ClassifyRequest
+    trace: DecisionTrace
+
+
 class IntentClassifier:
     """Rule-first classifier with conversation context and a guarded LLM fallback."""
 
@@ -71,7 +80,15 @@ class IntentClassifier:
             "FALLBACK": self._fallback_stage,
         }
 
-    async def classify(
+    async def classify(self, query: str, **kwargs: Any) -> IntentResult:
+        """Run every stage in order. FALLBACK always decides."""
+
+        result = await self.run_stages(self.begin(query, **kwargs), STAGE_ORDER)
+        if result is None:  # pragma: no cover
+            raise RuntimeError("FALLBACK stage must always decide")
+        return result
+
+    def begin(
         self,
         query: str,
         *,
@@ -81,7 +98,9 @@ class IntentClassifier:
         latest_biz_date: date | None = None,
         products: list[dict[str, Any]] | None = None,
         active_draft: dict[str, Any] | None = None,
-    ) -> IntentResult:
+    ) -> ClassificationRun:
+        """Open one classification. ``run_stages`` may then be called in parts."""
+
         request = ClassifyRequest(
             query=query,
             context=context,
@@ -99,7 +118,19 @@ class IntentClassifier:
             rules_version=rules.RULES_VERSION,
             active_draft_id=active_draft["id"] if active_draft else None,
         )
-        for stage in STAGE_ORDER:
+        return ClassificationRun(request, trace)
+
+    async def run_stages(
+        self, run: ClassificationRun, stages: Sequence[str]
+    ) -> IntentResult | None:
+        """Run ``stages`` in order and return the first decision, if any.
+
+        The router runs SESSION and RULE first, may hand the turn to the tool
+        agent, and continues with the remaining stages only when it has to.
+        """
+
+        request, trace = run.request, run.trace
+        for stage in stages:
             started = perf_counter()
             result = await self._stages[stage](request, trace)
             trace.stage_durations_ms[stage] = round((perf_counter() - started) * 1000, 3)
@@ -121,7 +152,7 @@ class IntentClassifier:
                     )
                 result.trace = trace
                 return result
-        raise RuntimeError("FALLBACK stage must always decide")  # pragma: no cover
+        return None
 
     # ── stages ───────────────────────────────────────────────────────────
 
@@ -334,7 +365,9 @@ class IntentClassifier:
                 return None
             if message.get("role") == "assistant":
                 decision = message.get("trace") or {}
-                if decision.get("response_reason"):
+                # A tool-agent turn is answered from several lookups at once: it has no
+                # single intent and slots that a bare follow-up could inherit.
+                if decision.get("response_reason") or decision.get("mode") == "tool_agent":
                     return None
                 query = decision.get("resolved_query")
             else:
@@ -370,6 +403,12 @@ _UNSUPPORTED = (
 _SALES_INTENTS = {"SALES_COMPARISON", "CHANNEL_ANALYSIS", "TREND", "DAILY_SUMMARY", "RANKING"}
 
 
+def relative_period_in(query: str) -> str | None:
+    """The relative period the query names, in the vocabulary of the agents and tools."""
+
+    return next((period for period, pattern in _PERIODS if re.search(pattern, query, re.I)), None)
+
+
 def unsupported_conditions(query: str) -> list[dict[str, str]]:
     return [
         {"name": "condition", "value": label, "reason": f"{label} 조건은 지원하지 않습니다"}
@@ -396,6 +435,22 @@ def _catalog_name(value: str, products: list[dict]) -> str | None:
 
     names, _remaining = _catalog_mentions(str(value), products, [])
     return names[0] if len(names) == 1 else None
+
+
+def product_mentions(query: str, products: list[dict]) -> tuple[list[str], list[str]]:
+    """Product nouns written in ``query``: catalog names first, then other nouns.
+
+    The first list holds the catalog names the text resolves to. The second
+    holds what was written but does not resolve to one product, either because
+    several match or because none does. Both are for a caller that will look
+    the names up itself and report what it finds.
+    """
+
+    ignored: list[dict[str, str]] = []
+    names, remaining = _catalog_mentions(query, products, ignored)
+    _unknown_in_slots(remaining, "order_exclude_item", ignored)
+    others = [entry["value"] for entry in ignored if entry["name"] == "product_name"]
+    return names, others
 
 
 def _catalog_mentions(query: str, products: list[dict], ignored: list) -> tuple[list[str], str]:
@@ -543,10 +598,8 @@ def extract_params(
                     }
                 )
     if intent in _SALES_INTENTS or intent == "PRODUCTION":
-        for period, pattern in _PERIODS:
-            if re.search(pattern, query, re.I):
-                params["relative_period"] = period
-                break
+        if period := relative_period_in(query):
+            params["relative_period"] = period
         if "객단가" in query:
             params["metric"] = "avg_ticket"
         elif re.search(r"건\s*수|주문\s*수(?!량)|객수", query):

@@ -213,3 +213,26 @@ async def test_the_demo_console_is_served(client):
     assert "text/html" in page.headers["content-type"]
     for asset in ("/demo/app.js", "/demo/styles.css"):
         assert (await client.get(asset)).status_code == 200
+
+
+async def test_pipeline_describes_read_only_tools_by_role(client):
+    body = (await client.get("/api/v1/meta/pipeline")).json()
+    # The test app runs in mock mode: fixed patterns plan, and no summary is written.
+    assert body["tool_agent"] == {
+        "max_steps": 4,
+        "max_tool_calls": 6,
+        "planner": "mock",
+        "nlg_summary": False,
+        "modes": ["fallback", "fast_path", "legacy_classifier", "tool_agent"],
+    }
+    assert body["tool_stage_after"] == "RULE"
+    tools = body["tools"]
+    assert len(tools) == len({row["name"] for row in tools}) == 14
+    assert all(row["read_only"] is True for row in tools)
+    hq_only = {"get_hq_summary", "get_hq_store_ranking"}
+    assert {row["name"] for row in tools if row["roles"] == ["hq_admin"]} == hq_only
+    assert all(
+        set(row["roles"]) == {"store_owner", "hq_admin"}
+        for row in tools
+        if row["name"] not in hq_only
+    )

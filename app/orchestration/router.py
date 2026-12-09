@@ -1,8 +1,9 @@
 """Agent router: classify a message, hand it to one agent, return the trace.
 
-The routing table below is the whole dispatch logic. Purchase-order intents
-go to the order agent, which can only propose; nothing on this path writes
-an order.
+The SESSION and RULE stages run first. A request that needs several lookups,
+or an edit of the open draft, then goes to the tool agent; everything else is
+dispatched by the routing table below, as before. Neither path writes an
+order: the order agent and the tools can only read and propose.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from time import perf_counter
-from typing import Any
+from typing import Any, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,9 +20,13 @@ from app.agents.base import AgentReply
 from app.agents.order_agent import OrderAgent
 from app.agents.production_agent import ProductionAgent
 from app.agents.sales_agent import SalesAgent
-from app.orchestration.intent import IntentClassifier
+from app.agents.tools import HQ_ADMIN, STORE_OWNER, ToolContext
+from app.orchestration import tool_gate
+from app.orchestration.intent import ClassificationRun, IntentClassifier, unsupported_conditions
+from app.orchestration.tool_types import ToolOutcome, ToolPlanner, TurnState
 from app.orchestration.trace import IntentResult
 from app.repositories import catalog, conversation, sales
+from app.services.llm import mock_reply_override
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +35,19 @@ ORDER_INTENTS = frozenset(
 )
 SALES_INTENTS = frozenset(
     {"SALES_COMPARISON", "CHANNEL_ANALYSIS", "TREND", "RANKING", "DAILY_SUMMARY"}
+)
+
+# How an answer was produced, by the stage that decided it.
+MODE_BY_SOURCE = {
+    "SESSION": "fast_path",
+    "RULE": "fast_path",
+    "CONTEXT": "fast_path",
+    "LLM": "legacy_classifier",
+    "FALLBACK": "fallback",
+    "TOOL_AGENT": "tool_agent",
+}
+ALL_STORES_OWNER_NOTICE = (
+    "전 점포 비교는 본사 권한에서만 조회할 수 있어 현재 점포 기준으로 답했습니다"
 )
 
 STATIC_REPLIES = {
@@ -92,10 +110,29 @@ class ChatResult:
             "intent": self.intent.intent,
             "sub_intent": self.intent.sub_intent,
             "source": self.intent.source,
+            "execution_mode": trace.get("mode"),
             "data": self.data,
             "actions": self.actions,
             "trace": trace,
         }
+
+
+class ToolRunner(Protocol):
+    async def run(
+        self, planner: ToolPlanner, state: TurnState, context: ToolContext
+    ) -> ToolOutcome: ...
+
+
+@dataclass
+class ToolAgent:
+    """The bounded tool loop and the planner that drives it."""
+
+    orchestrator: ToolRunner
+    planner: ToolPlanner
+
+    @property
+    def live(self) -> bool:
+        return self.planner.name == "live"
 
 
 class AgentRouter:
@@ -105,11 +142,13 @@ class AgentRouter:
         order_agent: OrderAgent,
         sales_agent: SalesAgent,
         production_agent: ProductionAgent,
+        tool_agent: ToolAgent | None = None,
     ) -> None:
         self.classifier = classifier
         self.order_agent = order_agent
         self.sales_agent = sales_agent
         self.production_agent = production_agent
+        self.tool_agent = tool_agent
 
     async def handle(
         self,
@@ -119,6 +158,7 @@ class AgentRouter:
         message: str,
         session_id: str,
         context: dict[str, Any] | None = None,
+        role: str = STORE_OWNER,
     ) -> ChatResult:
         started = perf_counter()
         recent = await conversation.recent_messages(session, session_id, store_id)
@@ -127,24 +167,78 @@ class AgentRouter:
         draft = (
             await conversation.read_active_draft(session, store_id, draft_id) if draft_id else None
         )
+        catalog_products = await catalog.list_products(session)
         products = [
             {
                 "name": product.name,
                 "is_orderable": product.is_orderable,
                 "category": product.category,
             }
-            for product in await catalog.list_products(session)
+            for product in catalog_products
         ]
-        intent = await self.classifier.classify(
+        today = await self.order_agent.target_date(session, store_id)
+        latest_biz_date = await sales.latest_biz_date(session, store_id)
+        run = self.classifier.begin(
             message,
             context=context,
             recent_messages=recent,
             products=products,
             active_draft=draft,
-            today=await self.order_agent.target_date(session, store_id),
-            latest_biz_date=await sales.latest_biz_date(session, store_id),
+            today=today,
+            latest_biz_date=latest_biz_date,
         )
-        agent_name, reply = await self._dispatch(session, store_id, intent)
+        decided = await self.classifier.run_stages(run, ("SESSION", "RULE"))
+        remaining: tuple[str, ...] = ("CONTEXT", "LLM", "FALLBACK")
+        reason = self._gate(message, decided, run, draft, recent)
+        if reason == tool_gate.UNMATCHED:
+            # Nothing matched so far. The page context is cheaper than a model call, so it
+            # goes first; the fixed planner has no pattern for what is left.
+            decided = await self.classifier.run_stages(run, ("CONTEXT",))
+            remaining = ("LLM", "FALLBACK")
+            if decided is not None or not (self.tool_agent and self.tool_agent.live):
+                reason = None
+
+        outcome: ToolOutcome | None = None
+        if reason and self.tool_agent:
+            tool_started = perf_counter()
+            state = TurnState(
+                message=message,
+                store_id=store_id,
+                role=role,
+                today=today,
+                latest_biz_date=latest_biz_date,
+                products=[
+                    {"product_id": product.id, **entry}
+                    for product, entry in zip(catalog_products, products, strict=True)
+                ],
+                active_draft=draft,
+                recent_messages=recent,
+                gate_reason=reason,
+                pre_intent=decided,
+            )
+            outcome = await self.tool_agent.orchestrator.run(
+                self.tool_agent.planner,
+                state,
+                ToolContext(session, store_id, role, today, latest_biz_date),
+            )
+            run.trace.tool_calls = outcome.tool_calls()
+            run.trace.tool_agent = {
+                **outcome.as_trace(),
+                "gate_reason": reason,
+                "handled": outcome.handled,
+            }
+            run.trace.stage_durations_ms["TOOL"] = round((perf_counter() - tool_started) * 1000, 3)
+
+        if outcome is not None and outcome.handled and outcome.reply is not None:
+            agent_name = "tool_agent"
+            intent, reply = self._tool_reply(message, run, outcome, reason, role, draft)
+        else:
+            intent = decided or await self.classifier.run_stages(run, remaining)
+            if intent is None:  # pragma: no cover
+                raise RuntimeError("FALLBACK stage must always decide")
+            agent_name, reply = await self._dispatch(session, store_id, intent)
+        if intent.trace:
+            intent.trace.mode = MODE_BY_SOURCE.get(intent.source, "fast_path")
 
         # A condition that was recognised but not applied is never dropped silently:
         # it is named in the answer and recorded in the trace.
@@ -194,7 +288,11 @@ class AgentRouter:
                     "session_id": session_id,
                     "intent": intent.intent,
                     "source": intent.source,
+                    "mode": intent.trace.mode if intent.trace else None,
                     "stages": [step["stage"] for step in intent.trace.steps]
+                    if intent.trace
+                    else [],
+                    "tools": [call["tool"] for call in intent.trace.tool_calls]
                     if intent.trace
                     else [],
                     "elapsed_ms": result.elapsed_ms,
@@ -203,6 +301,73 @@ class AgentRouter:
             )
         )
         return result
+
+    def _gate(
+        self,
+        message: str,
+        decided: IntentResult | None,
+        run: ClassificationRun,
+        draft: dict[str, Any] | None,
+        recent: list[dict[str, Any]],
+    ) -> str | None:
+        # A scripted model reply is a request to show the guarded classification itself.
+        if self.tool_agent is None or mock_reply_override.get() is not None:
+            return None
+        return tool_gate.gate_reason(
+            message, pre=decided, trace=run.trace, active_draft=draft, recent_messages=recent
+        )
+
+    @staticmethod
+    def _tool_reply(
+        message: str,
+        run: ClassificationRun,
+        outcome: ToolOutcome,
+        reason: str | None,
+        role: str,
+        draft: dict[str, Any] | None,
+    ) -> tuple[IntentResult, AgentReply]:
+        """Turn what the tool agent produced into the reply and the stored decision."""
+
+        composed = outcome.reply
+        assert composed is not None
+        trace = run.trace
+        # Whatever the rules concluded about this message no longer describes the answer.
+        trace.response_reason = None
+        trace.nlg = outcome.nlg
+        passed = sum(1 for call in trace.tool_calls if call["status"] == "PASS")
+        trace.step(
+            "TOOL",
+            "match",
+            f"{reason} · 계획 {outcome.steps}회 · 도구 {passed}/{len(trace.tool_calls)}건 통과"
+            f" · {outcome.stop_reason}",
+        )
+        # Conditions no tool takes are still named, as on the older path.
+        ignored = [
+            entry
+            for entry in unsupported_conditions(message)
+            if not (reason == tool_gate.HQ_OVERVIEW and entry["value"] == "전 점포")
+        ]
+        if reason == tool_gate.HQ_OVERVIEW and role != HQ_ADMIN:
+            ignored.append({"name": "scope", "value": "전 점포", "reason": ALL_STORES_OWNER_NOTICE})
+        params: dict[str, Any] = {}
+        if draft is not None and composed.sub_intent in tool_gate.DRAFT_SUB_INTENTS:
+            params["active_draft_id"] = draft["id"]
+        intent = IntentResult(
+            intent=composed.intent,
+            source="TOOL_AGENT",
+            sub_intent=composed.sub_intent,
+            params=params,
+            resolved_query=message,
+            trace=trace,
+            ignored_params=ignored,
+        )
+        reply = AgentReply(
+            composed.answer,
+            data=composed.data,
+            actions=composed.actions,
+            ignored_params=composed.ignored_params,
+        )
+        return intent, reply
 
     async def _dispatch(
         self, session: AsyncSession, store_id: str, intent: IntentResult

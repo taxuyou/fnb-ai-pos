@@ -102,29 +102,38 @@ async def test_draft_is_store_scoped_rechecked_and_never_edited_by_chat(client, 
     before = created.json()
     draft_id = before["draft_order_id"]
     classifier = app.state.agent_router.classifier
-    classify = classifier.classify
+    begin = classifier.begin
     observed = []
 
-    async def capture(*args, **kwargs):
+    def capture(*args, **kwargs):
         observed.append(kwargs["active_draft"])
         assert {"name": "드립 커피", "is_orderable": False, "category": "음료"} in kwargs[
             "products"
         ]
-        return await classify(*args, **kwargs)
+        return begin(*args, **kwargs)
 
-    monkeypatch.setattr(classifier, "classify", capture)
+    # The router opens one classification and runs its stages in two parts.
+    monkeypatch.setattr(classifier, "begin", capture)
     first = await ask(client, "브라우니만 10개 줄여줘", context={"active_draft_id": draft_id})
-    assert (first["intent"], first["sub_intent"]) == ("ORDER", "ORDER_ADJUST")
-    assert first["trace"]["params"] == {
-        "product_name": "브라우니",
-        "active_draft_id": draft_id,
-        "quantity_change": -10,
-    }
+    # A quantity change on an open draft is planned with tools and comes back as a proposal.
+    assert (first["intent"], first["sub_intent"], first["source"]) == (
+        "ORDER",
+        "ORDER_DRAFT_PATCH",
+        "TOOL_AGENT",
+    )
+    assert first["trace"]["params"] == {"active_draft_id": draft_id}
+    proposed = first["actions"][0]
+    assert (proposed["type"], proposed["expected_version"], proposed["quantities"]) == (
+        "apply_draft_patch",
+        1,
+        {"P002": 5},
+    )
     assert observed[-1] == {
         "id": draft_id,
         "status": "DRAFT",
+        "version": 1,
         "total_quantity": 15,
-        "items": [{"name": "브라우니", "quantity": 15}],
+        "items": [{"product_id": "P002", "name": "브라우니", "quantity": 15}],
     }
     sales = await ask(client, "오늘 매출", session_id=first["session_id"])
     assert "active_draft_id" not in sales["trace"]["params"]
@@ -141,6 +150,9 @@ async def test_draft_is_store_scoped_rechecked_and_never_edited_by_chat(client, 
     )
     assert observed[-1] is None
     assert "active_draft_id" not in foreign["trace"]["params"]
+    # Another store's draft is not a draft here: no tool ran and nothing is proposed.
+    assert (foreign["source"], foreign["trace"]["tool_calls"]) == ("RULE", [])
+    assert all(action["type"] != "apply_draft_patch" for action in foreign["actions"])
     cleared = await ask(
         client, "그렇게 해줘", session_id=first["session_id"], context={"active_draft_id": None}
     )

@@ -52,8 +52,12 @@ async def read_active_draft(session: AsyncSession, store_id: str, draft_id: str)
     return {
         "id": order.id,
         "status": order.status,
+        "version": order.version,
         "total_quantity": order.total_quantity,
-        "items": [{"name": item.product_name, "quantity": item.quantity} for item in order.items],
+        "items": [
+            {"product_id": item.product_id, "name": item.product_name, "quantity": item.quantity}
+            for item in order.items
+        ],
     }
 
 

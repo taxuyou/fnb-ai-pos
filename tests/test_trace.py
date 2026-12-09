@@ -84,6 +84,8 @@ async def test_request_log_is_one_structured_line_without_query_or_headers(clien
         "session_id": reply["session_id"],
         "intent": reply["intent"],
         "source": reply["source"],
+        "mode": "fast_path",
         "stages": ["SESSION", "RULE"],
+        "tools": [],
         "elapsed_ms": reply["trace"]["elapsed_ms"],
     }
