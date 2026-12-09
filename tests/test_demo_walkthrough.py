@@ -155,10 +155,11 @@ async def test_a_live_llm_server_skips_scripted_replies_and_a_mismatch_fails_the
     async with running_app(database_url, clock, **overrides) as app:
         async with http_client(app) as client:
             report, text = await walk(client)
-    assert results(report) == (ALL_STEPS - 5, 1, 4), text
+    assert results(report) == (ALL_STEPS - 6, 1, 5), text
     assert report.exit_code == 1
-    assert text.count("SKIP  서버 설정이 LLM_MODE=live") == 4
-    assert "503 save_failed" in text
+    assert text.count("SKIP  서버 설정이 LLM_MODE=live") == 5
+    assert "LLM_MODE=live 이라 저장 장애 시연을 건너뜁니다" in text
+    assert "503 save_failed" not in text
     assert "FAIL  source: 기대 LLM, 실제 FALLBACK" in text
     assert "FAIL 1" in text.splitlines()[-1]
     assert "실패한 단계가 있습니다" in text.splitlines()[-1]

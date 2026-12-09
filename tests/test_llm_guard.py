@@ -78,7 +78,6 @@ def test_a_date_param_is_normalised():
         ('{"intent": ["ORDER"]}', "missing_intent"),
         ('{"intent": 7}', "missing_intent"),
         (reply("DROP_ALL_ORDERS"), "intent_not_allowed"),
-        (reply("order"), "intent_not_allowed"),  # the allow-list is case-sensitive
         (reply("ORDER_CONFIRM"), "intent_not_allowed"),
         ('{"intent": "ORDER", "params": "DROP TABLE orders"}', "invalid_params"),
         ('{"intent": "ORDER", "params": ["x"]}', "invalid_params"),
@@ -88,10 +87,17 @@ def test_a_date_param_is_normalised():
         (reply("TREND", {"metric": "profit"}), "invalid_params"),
         (reply("TREND", {"channel": {"$ne": None}}), "invalid_params"),
         (reply("ORDER", {"reference_date": "어제"}), "invalid_params"),
+        (reply("order_like_reference", {"reference_date": 0}), "invalid_params"),
+        (reply("order_like_reference", {"reference_date": "2025/03/04"}), "invalid_params"),
         (reply("ORDER", {"exclude_items": "냅킨"}), "invalid_params"),
+        (reply("order_exclude_item", {"exclude_items": [""]}), "invalid_params"),
+        (reply("order_exclude_item", {"exclude_items": ["   "]}), "invalid_params"),
+        (reply("order_exclude_item", {"exclude_items": ["브라우니", "  "]}), "invalid_params"),
         (reply("ORDER", {"exclude_items": ["x"] * 11}), "invalid_params"),
         (reply("ORDER", {"exclude_items": ["x" * 41]}), "invalid_params"),
         (reply("ORDER", {"period_name": "x" * 21}), "invalid_params"),
+        (reply("order_compare_special", {"period_name": "   "}), "invalid_params"),
+        (reply("PRODUCTION", {"product_name": "   "}), "invalid_params"),
     ],
 )
 def test_blocked_replies(raw, reason):
@@ -101,6 +107,177 @@ def test_blocked_replies(raw, reason):
     assert verdict.reason == reason
     assert verdict.intent is None
     assert verdict.params == {}
+
+
+@pytest.mark.parametrize(
+    ("raw_intent", "expected"),
+    [
+        ("order", "ORDER"),
+        ("  ORDER  ", "ORDER"),
+        ("ORDER_EXCLUDE_ITEM", "order_exclude_item"),
+        (" order_exclude_item ", "order_exclude_item"),
+        ("Order_Like_Reference", "order_like_reference"),
+        ("ORDER_COMPARE_SPECIAL", "order_compare_special"),
+        ("sales_comparison", "SALES_COMPARISON"),
+        ("  trend ", "TREND"),
+    ],
+)
+def test_intent_whitespace_and_case_are_normalised(raw_intent, expected):
+    verdict = validate_intent_reply(reply(raw_intent))
+    assert verdict.passed
+    assert verdict.intent == expected
+
+
+def test_avg_ticket_and_period_enums_pass():
+    verdict = validate_intent_reply(
+        reply(
+            "SALES_COMPARISON",
+            {"relative_period": "last_month", "metric": "avg_ticket", "channel": "delivery"},
+        )
+    )
+    assert verdict.passed
+    assert verdict.params == {
+        "relative_period": "last_month",
+        "metric": "avg_ticket",
+        "channel": "delivery",
+    }
+
+
+def test_exclude_items_are_stripped():
+    verdict = validate_intent_reply(
+        reply(
+            "order_exclude_item",
+            {"base_option": "two_weeks", "exclude_items": ["  브라우니  ", " 종이 냅킨 200매"]},
+        )
+    )
+    assert verdict.passed
+    assert verdict.params == {
+        "base_option": "two_weeks",
+        "exclude_items": ["브라우니", "종이 냅킨 200매"],
+    }
+
+
+def test_irrelevant_params_for_intent_are_dropped_and_recorded():
+    verdict = validate_intent_reply(
+        reply(
+            "TREND",
+            {
+                "metric": "sales",
+                "exclude_items": ["브라우니"],
+                "base_option": "last_week",
+                "period_name": "추석",
+            },
+        )
+    )
+    assert verdict.passed
+    assert verdict.intent == "TREND"
+    assert verdict.params == {"metric": "sales"}
+    assert verdict.dropped_params == {
+        "exclude_items": ["브라우니"],
+        "base_option": "last_week",
+        "period_name": "추석",
+    }
+    assert verdict.as_dict()["dropped_params"] == verdict.dropped_params
+
+
+@pytest.mark.parametrize(
+    ("intent", "params", "expected_kept", "expected_dropped"),
+    [
+        (
+            "SENSITIVE_BLOCKED",
+            {"relative_period": "today", "metric": "sales"},
+            {},
+            {"relative_period": "today", "metric": "sales"},
+        ),
+        (
+            "FAQ",
+            {"channel": "delivery"},
+            {},
+            {"channel": "delivery"},
+        ),
+        (
+            "PRODUCTION",
+            {"product_name": "소금빵", "channel": "takeout"},
+            {"product_name": "소금빵"},
+            {"channel": "takeout"},
+        ),
+        (
+            "ORDER",
+            {"base_option": "two_weeks", "product_name": "브라우니", "relative_period": "today"},
+            {"base_option": "two_weeks", "product_name": "브라우니"},
+            {"relative_period": "today"},
+        ),
+        (
+            "order_like_reference",
+            {"reference_date": "2025-03-04", "channel": "in_store"},
+            {"reference_date": "2025-03-04"},
+            {"channel": "in_store"},
+        ),
+        (
+            "order_compare_special",
+            {"period_name": "추석", "metric": "order_count"},
+            {"period_name": "추석"},
+            {"metric": "order_count"},
+        ),
+    ],
+)
+def test_intent_param_cross_validation_matrix(intent, params, expected_kept, expected_dropped):
+    verdict = validate_intent_reply(reply(intent, params), today=date(2025, 3, 12))
+    assert verdict.passed
+    assert verdict.params == expected_kept
+    assert verdict.dropped_params == expected_dropped
+
+
+def test_reference_date_range_checked_when_today_is_given():
+    today = date(2025, 3, 12)
+
+    valid_recent = validate_intent_reply(
+        reply("order_like_reference", {"reference_date": "2025-03-04"}), today=today
+    )
+    assert valid_recent.passed
+
+    valid_today = validate_intent_reply(
+        reply("order_like_reference", {"reference_date": "2025-03-12"}), today=today
+    )
+    assert valid_today.passed
+
+    valid_boundary_past = validate_intent_reply(
+        reply("order_like_reference", {"reference_date": "2023-03-13"}), today=today
+    )
+    assert valid_boundary_past.passed
+
+    too_old = validate_intent_reply(
+        reply("order_like_reference", {"reference_date": "2023-03-12"}), today=today
+    )
+    assert not too_old.passed
+    assert too_old.reason == "reference_date_out_of_range"
+
+    future = validate_intent_reply(
+        reply("order_like_reference", {"reference_date": "2025-03-13"}), today=today
+    )
+    assert not future.passed
+    assert future.reason == "reference_date_out_of_range"
+
+    far_future = validate_intent_reply(
+        reply("order_like_reference", {"reference_date": "2099-01-01"}), today=today
+    )
+    assert not far_future.passed
+    assert far_future.reason == "reference_date_out_of_range"
+
+    skipped_without_today = validate_intent_reply(
+        reply("order_like_reference", {"reference_date": "2099-01-01"})
+    )
+    assert skipped_without_today.passed
+
+
+async def test_dropped_params_do_not_leak_into_classifier_result():
+    result, _gateway = await classify_with(
+        reply("TREND", {"metric": "order_count", "exclude_items": ["브라우니"]})
+    )
+    assert (result.intent, result.source) == ("TREND", "LLM")
+    assert result.params["metric"] == "order_count"
+    assert "exclude_items" not in result.params
+    assert result.trace.llm["guard"]["dropped_params"] == {"exclude_items": ["브라우니"]}
 
 
 def test_extract_json_object_never_reads_inside_an_array_or_text():
@@ -164,7 +341,7 @@ async def test_a_blocked_reply_cannot_choose_the_fallback_intent():
 async def test_the_llm_is_not_called_when_a_rule_decides():
     result, gateway = await classify_with(reply("FAQ"), query="주문 건수 추이 알려줘")
     assert (result.intent, result.source) == ("TREND", "RULE")
-    assert gateway.calls == []
+    assert not gateway.calls
     assert result.trace.llm is None
 
 
@@ -173,13 +350,13 @@ async def test_the_llm_is_not_called_when_the_page_context_decides():
         reply("FAQ"), query="수량 좀 줄여줘", context={"current_page": "orders"}
     )
     assert result.source == "CONTEXT"
-    assert gateway.calls == []
+    assert not gateway.calls
 
 
 async def test_the_llm_is_not_called_for_an_opaque_token():
     result, gateway = await classify_with(reply("ORDER"), query="AB12")
     assert (result.intent, result.source) == ("FAQ", "FALLBACK")
-    assert gateway.calls == []
+    assert not gateway.calls
 
 
 async def test_an_llm_failure_falls_back():

@@ -95,9 +95,9 @@
                       <th class="num">현재고</th>
                       <th class="num">안전재고</th>
                       <th class="num col-cover">소진 예상</th>
-                      <th class="num">추천</th>
+                      <th class="num" id="th-baseline">추천</th>
                       <th class="num">발주 수량</th>
-                      <th class="num">추천 대비</th>
+                      <th class="num" id="th-ratio">추천 대비</th>
                       <th>위험</th>
                     </tr>
                   </thead>
@@ -125,7 +125,7 @@
                         <th>상태</th>
                         <th class="num">수량</th>
                         <th class="num">금액</th>
-                        <th>확정 시각</th>
+                        <th>시각</th>
                       </tr>
                     </thead>
                     <tbody></tbody>
@@ -266,8 +266,11 @@
       <!-- AI 어시스턴트 -->
       <aside class="chat" aria-labelledby="chat-title">
         <header class="chat-head">
-          <div>
-            <h2 id="chat-title">AI 어시스턴트</h2>
+          <div class="chat-head-text">
+            <div class="chat-title-row">
+              <h2 id="chat-title">AI 어시스턴트</h2>
+              <span class="draft-pill" id="chat-draft" hidden></span>
+            </div>
             <p id="chat-context"></p>
           </div>
           <button type="button" class="ghost" id="chat-clear">새 대화</button>

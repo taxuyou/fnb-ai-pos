@@ -37,6 +37,7 @@ async def pipeline(request: Request) -> dict[str, Any]:
     guard = request.app.state.approval.guard
     return {
         "stages": list(STAGE_ORDER),
+        "rules_version": rules.RULES_VERSION,
         "rules": [{"name": rule.name, "intent": rule.intent} for rule in rules.RULES],
         "llm_guard": {
             "allowed_intents": sorted(ALLOWED_LLM_INTENTS),

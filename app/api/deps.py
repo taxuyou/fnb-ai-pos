@@ -44,7 +44,22 @@ def get_actor(request: Request) -> Actor:
             status_code=403,
             detail={"code": "role_required", "message": "X-User-Role 헤더가 필요합니다."},
         )
-    return Actor(user_id=request.headers.get("X-User-Id") or "anonymous", role=role)
+    user_id = request.headers.get("X-User-Id") or "anonymous"
+    if len(user_id) > 40:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "user_id_too_long", "message": "사용자 ID는 40자 이하여야 합니다."},
+        )
+    return Actor(user_id=user_id, role=role)
+
+
+def require_store_owner(actor: Actor = Depends(get_actor)) -> Actor:
+    if actor.role != "store_owner":
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "store_owner_only", "message": "점포 운영자 권한이 필요합니다."},
+        )
+    return actor
 
 
 def require_hq(actor: Actor = Depends(get_actor)) -> Actor:

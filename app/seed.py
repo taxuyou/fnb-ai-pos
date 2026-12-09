@@ -241,6 +241,10 @@ async def seed_database(
                 updated_at=confirmed_at,
                 risk_checked_at=confirmed_at,
                 confirmed_at=confirmed_at,
+                # A confirmed order: the risk check covers the version that was confirmed.
+                version=1,
+                risk_checked_version=1,
+                baseline_source="recommendation",
             )
             for product_id, pname, _category, price, orderable, base in PRODUCTS:
                 if not orderable:

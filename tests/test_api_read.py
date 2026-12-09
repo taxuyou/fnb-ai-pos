@@ -162,6 +162,45 @@ async def test_head_office_sees_a_store_draft_in_progress(client):
     assert row["orders_in_progress"] == 1
 
 
+async def test_head_office_can_read_but_cannot_write_store_orders_or_alerts(client):
+    orders = "/api/v1/orders"
+    draft = (
+        await client.post(
+            f"{orders}/draft", headers=OWNER, json={"store_id": STORE, "quantities": {"P001": 3}}
+        )
+    ).json()
+    draft_id = draft["draft_order_id"]
+    path = f"{orders}/draft/{draft_id}"
+    assert (await client.get(path, headers=HQ)).status_code == 200
+    alerts = f"/api/v1/stores/{STORE}/alerts"
+    alert = (await client.get(alerts, headers=HQ)).json()["alerts"][0]
+    for method, url, body in (
+        ("POST", f"{orders}/draft", {"store_id": STORE, "quantities": {"P001": 1}}),
+        ("PATCH", path, {"quantities": {"P001": 9}}),
+        ("POST", f"{path}/risk", None),
+        ("POST", f"{orders}/confirm", {"draft_order_id": draft_id}),
+        ("POST", f"{alerts}/scan", None),
+        ("POST", f"/api/v1/alerts/{alert['id']}/ack", None),
+    ):
+        response = await client.request(method, url, json=body, headers=HQ)
+        assert response.status_code == 403
+        assert response.json()["detail"]["code"] == "store_owner_only"
+    assert (await client.get(path, headers=OWNER)).json()["version"] == draft["version"]
+    open_alerts = (await client.get(f"{alerts}?status=OPEN", headers=OWNER)).json()["alerts"]
+    assert alert["id"] in {a["id"] for a in open_alerts}
+
+
+async def test_actor_user_id_has_a_40_character_limit(client):
+    url = "/api/v1/orders/draft"
+    body = {"store_id": STORE, "quantities": {"P001": 1}}
+    accepted = await client.post(url, headers={**OWNER, "X-User-Id": "u" * 40}, json=body)
+    assert accepted.status_code == 201
+    assert accepted.json()["created_by"] == "u" * 40
+    refused = await client.post(url, headers={**OWNER, "X-User-Id": "u" * 41}, json=body)
+    assert refused.status_code == 422
+    assert refused.json()["detail"]["code"] == "user_id_too_long"
+
+
 # ── demo console ─────────────────────────────────────────────────────────
 
 

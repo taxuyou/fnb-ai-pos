@@ -11,6 +11,7 @@ from app.workflows.confirm_guard import (
     DEFAULT_MAX_ENTRIES,
     DEFAULT_TTL_SECONDS,
     DuplicateConfirmGuard,
+    GuardFull,
     make_confirm_fingerprint,
 )
 from tests.conftest import FakeClock
@@ -77,17 +78,19 @@ def test_lookup_reports_remaining_seconds(guard, clock):
     assert hit.remaining_seconds == 17.5
 
 
-@pytest.mark.parametrize("elapsed", [0.0, 0.001, 15.0, 29.999, 30.0])
+@pytest.mark.parametrize("elapsed", [0.0, 0.001, 15.0, 29.999])
 def test_inside_the_window_is_a_duplicate(guard, clock, elapsed):
     guard.reserve(FINGERPRINT)
+    guard.commit(FINGERPRINT, "saved")
     clock.advance(elapsed)
     assert guard.lookup(FINGERPRINT) is not None
     assert guard.reserve(FINGERPRINT) is False
 
 
-@pytest.mark.parametrize("elapsed", [30.001, 31.0, 3600.0])
+@pytest.mark.parametrize("elapsed", [30.0, 30.001, 31.0, 3600.0])
 def test_after_the_window_the_plan_is_accepted_again(guard, clock, elapsed):
     guard.reserve(FINGERPRINT)
+    guard.commit(FINGERPRINT, "saved")
     clock.advance(elapsed)
     assert guard.lookup(FINGERPRINT) is None
     assert guard.reserve(FINGERPRINT) is True
@@ -95,10 +98,11 @@ def test_after_the_window_the_plan_is_accepted_again(guard, clock, elapsed):
 
 def test_rejected_retries_do_not_extend_the_window(guard, clock):
     guard.reserve(FINGERPRINT)
-    for _ in range(5):
-        clock.advance(6.0)  # 6s, 12s, ... 30s: all inside the original window
+    guard.commit(FINGERPRINT, "saved")
+    for _ in range(4):
+        clock.advance(6.0)
         assert guard.reserve(FINGERPRINT) is False
-    clock.advance(0.001)
+    clock.advance(6.0)
     assert guard.reserve(FINGERPRINT) is True
 
 
@@ -143,27 +147,42 @@ def test_commit_does_not_restart_the_window(guard, clock):
 # ── capacity ─────────────────────────────────────────────────────────────
 
 
-def test_oldest_entries_are_dropped_past_capacity(clock):
-    guard = DuplicateConfirmGuard(max_entries=100, clock=clock)
-    for index in range(101):
+def test_full_guard_refuses_new_plans_and_keeps_all_live_entries(guard):
+    for index in range(DEFAULT_MAX_ENTRIES):
         guard.reserve(f"fp-{index}")
-        clock.advance(0.001)
-    assert len(guard) <= 100
-    assert guard.lookup("fp-0") is None
-    assert guard.lookup("fp-100") is not None
+        guard.commit(f"fp-{index}", str(index))
+    with pytest.raises(GuardFull):
+        guard.reserve("new")
+    assert len(guard) == DEFAULT_MAX_ENTRIES
+    for index in range(DEFAULT_MAX_ENTRIES):
+        assert guard.reserve(f"fp-{index}") is False
+        assert guard.lookup(f"fp-{index}").reference == str(index)
 
 
-def test_a_small_cache_keeps_its_newest_entries(clock):
-    guard = DuplicateConfirmGuard(max_entries=4, clock=clock)
-    for index in range(5):
-        guard.reserve(f"fp-{index}")
-    assert guard.lookup("fp-4") is not None
-    assert 1 <= len(guard) <= 4
+def test_capacity_reclaims_only_expired_completed_entries(clock):
+    guard = DuplicateConfirmGuard(max_entries=3, clock=clock)
+    guard.reserve("in-flight")
+    guard.reserve("old")
+    guard.commit("old", "first-order")
+    clock.advance(12)
+    guard.reserve("live")
+    guard.commit("live", "second-order")
+    clock.advance(18)
+    assert guard.reserve("new") is True
+    assert guard.lookup("old") is None
+    assert guard.lookup("live").remaining_seconds == 12
+    assert guard.reserve("in-flight") is False
+    with pytest.raises(GuardFull):
+        guard.reserve("another")
+    guard.release("in-flight")
+    assert guard.reserve("another") is True
 
 
 def test_expired_entries_are_removed_on_access(guard, clock):
     guard.reserve("a")
     guard.reserve("b")
+    guard.commit("a", "order-a")
+    guard.commit("b", "order-b")
     clock.advance(30.001)
     assert guard.lookup("c") is None
     assert len(guard) == 0

@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import pytest
+from sqlalchemy import update
+
+from app.db.models import DailyProductSales, Product
+from app.workflows.confirm_guard import DuplicateConfirmGuard
 from tests.conftest import OWNER, STORE, http_client, running_app
 
 
@@ -70,6 +75,7 @@ async def test_full_flow_option_to_confirmed_order(client):
     assert draft["status"] == "DRAFT"
     assert draft["option_label"] == "1주 전 같은 요일"
     assert draft["risk"] is None
+    assert (draft["baseline_source"], draft["version"]) == ("recommendation", 1)
     assert draft["workflow"]["allowed_actions"] == ["edit", "check_risk"]
 
     first = draft["items"][0]
@@ -99,6 +105,7 @@ async def test_full_flow_option_to_confirmed_order(client):
     body = confirmed.json()
     assert body["result"] == "CONFIRMED"
     assert body["order"]["status"] == "CONFIRMED"
+    assert body["order"]["version"] == 5
     assert body["order"]["confirmed_by"] == "owner-1"
     assert body["order"]["workflow"]["allowed_actions"] == []
     assert body["order"]["workflow"]["duplicate_guard"]["active"] is True
@@ -112,6 +119,76 @@ async def test_confirm_without_a_risk_check_is_a_conflict(client):
     response = await confirm(client, draft["draft_order_id"])
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "risk_check_required"
+
+
+async def test_option_baselines_survive_explicit_quantities_and_a_patch(client):
+    options = (await client.get(f"/api/v1/orders/{STORE}/options", headers=OWNER)).json()
+    option = options["options"][0]
+    first, second = option["items"][:2]
+    low, high = first["product_id"], second["product_id"]
+    original = {low: first["quantity"], high: second["quantity"]}
+    quantities = {low: 0, high: original[high] * 2}
+    draft = await new_draft(client, option_id=option["option_id"], quantities=quantities)
+    path = f"/api/v1/orders/draft/{draft['draft_order_id']}"
+    assert draft["baseline_source"] == "recommendation"
+    assert {i["product_id"]: i["baseline_quantity"] for i in draft["items"]} == original
+    checked = (await client.post(f"{path}/risk", headers=OWNER)).json()
+    assert {i["product_id"]: i["risk_type"] for i in checked["risk"]["items"]} == {
+        low: "SHORTAGE",
+        high: "WASTE",
+    }
+    edited = (
+        await client.patch(path, headers=OWNER, json={"quantities": {low: original[low]}})
+    ).json()
+    assert edited["version"] == checked["version"] + 1
+    stored = (await client.get(path, headers=OWNER)).json()
+    assert {i["product_id"]: i["baseline_quantity"] for i in stored["items"]} == original
+    assert {i["product_id"]: i["quantity"] for i in stored["items"]} == {
+        **quantities,
+        low: original[low],
+    }
+
+
+async def test_option_rejects_orderable_items_missing_from_the_recommendation(app, client):
+    async with app.state.session_factory() as session:
+        await session.execute(
+            update(DailyProductSales)
+            .where(DailyProductSales.store_id == STORE, DailyProductSales.product_id == "P001")
+            .values(sold_qty=0)
+        )
+        await session.commit()
+    response = await client.post(
+        "/api/v1/orders/draft",
+        headers=OWNER,
+        json={"store_id": STORE, "option_id": "option_last_week", "quantities": {"P001": 3}},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "item_not_in_option"
+
+
+async def test_manual_risk_explains_its_baseline_even_after_reloading(client):
+    draft = await new_draft(client, quantities={"P001": 10, "P002": 10, "P003": 0})
+    path = f"/api/v1/orders/draft/{draft['draft_order_id']}"
+    assert draft["baseline_source"] == "manual"
+    checked = (await client.post(f"{path}/risk", headers=OWNER)).json()
+    assert checked["risk"]["level"] == "LOW"
+    assert "직접 입력" in checked["risk"]["summary"]
+    adjusted = (
+        await client.post(
+            f"{path}/risk", headers=OWNER, json={"quantities": {"P001": 2, "P002": 20, "P003": 1}}
+        )
+    ).json()
+    saved = (await client.get(path, headers=OWNER)).json()
+    assert saved["baseline_source"] == "manual"
+    assert saved["risk"] == adjusted["risk"]
+    assert {i["product_id"]: i["expected_quantity"] for i in saved["risk"]["items"]} == {
+        "P001": 10,
+        "P002": 10,
+        "P003": 0,
+    }
+    for message in [saved["risk"]["summary"], *(i["message"] for i in saved["risk"]["items"])]:
+        assert "직접 입력" in message
+        assert "예상 수요" not in message
 
 
 async def test_confirm_after_an_edit_is_a_conflict_until_rechecked(client):
@@ -153,6 +230,28 @@ async def test_the_same_plan_resubmitted_as_a_new_draft_is_a_duplicate(client):
     assert body["order"]["status"] == "RISK_CHECKED"  # the second draft was not saved
 
 
+async def test_an_unchecked_duplicate_must_pass_risk_check_first(client):
+    first = await risk_checked_draft(client, {"P001": 10})
+    await confirm(client, first["draft_order_id"])
+    unchecked = await new_draft(client, quantities={"P001": 10})
+    response = await confirm(client, unchecked["draft_order_id"])
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "risk_check_required"
+
+
+async def test_full_guard_returns_503_and_allows_retry_on_expiry(client, approval, clock):
+    approval.guard = DuplicateConfirmGuard(max_entries=1, clock=clock)
+    first = await risk_checked_draft(client, {"P001": 10})
+    second = await risk_checked_draft(client, {"P001": 11})
+    assert (await confirm(client, first["draft_order_id"])).json()["result"] == "CONFIRMED"
+    response = await confirm(client, second["draft_order_id"])
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "confirm_guard_full"
+    assert (await confirm(client, first["draft_order_id"])).json()["result"] == "DUPLICATE"
+    clock.advance(30.0)
+    assert (await confirm(client, second["draft_order_id"])).json()["result"] == "CONFIRMED"
+
+
 async def test_a_changed_quantity_is_accepted_inside_the_window(client):
     first = await risk_checked_draft(client)
     await confirm(client, first["draft_order_id"])
@@ -184,8 +283,11 @@ async def test_a_failed_save_answers_503_and_the_retry_succeeds(client):
     assert (await confirm(client, order_id)).json()["result"] == "CONFIRMED"
 
 
-async def test_the_fault_header_is_ignored_when_demo_tools_are_off(database_url, clock):
-    async with running_app(database_url, clock, DEMO_TOOLS=False) as app:
+@pytest.mark.parametrize(
+    "overrides", [{"DEMO_TOOLS": False}, {"LLM_MODE": "live"}, {"LLM_MODE": " LIVE "}]
+)
+async def test_the_fault_header_is_ignored_outside_mock_demo_mode(database_url, clock, overrides):
+    async with running_app(database_url, clock, **overrides) as app:
         async with http_client(app) as client:
             draft = await risk_checked_draft(client)
             response = await confirm(
@@ -241,3 +343,98 @@ async def test_editing_a_confirmed_order_is_a_conflict(client):
     )
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "already_confirmed"
+
+
+async def test_quantity_limit_on_create_edit_and_risk_check(client):
+    products = (
+        await client.get(f"/api/v1/stores/{STORE}/products?orderable=true", headers=OWNER)
+    ).json()["products"]
+    draft = await new_draft(client, quantities={p["id"]: 10_000 for p in products})
+    assert draft["total_quantity"] == 10_000 * len(products)
+    assert draft["total_amount"] == 10_000 * sum(p["unit_price"] for p in products)
+    path = f"/api/v1/orders/draft/{draft['draft_order_id']}"
+    too_many = {"quantities": {"P001": 10_001}}
+    for method, url, body in (
+        ("POST", "/api/v1/orders/draft", {"store_id": STORE, **too_many}),
+        ("PATCH", path, too_many),
+        ("POST", f"{path}/risk", too_many),
+    ):
+        response = await client.request(method, url, headers=OWNER, json=body)
+        assert response.status_code == 422
+        assert response.json()["detail"]["code"] == "quantity_too_large"
+    assert (await client.get(path, headers=OWNER)).json()["version"] == draft["version"]
+
+
+async def test_total_amount_overflow_is_rejected_before_writing(app, client):
+    async with app.state.session_factory() as session:
+        await session.execute(
+            update(Product).where(Product.id == "P001").values(unit_price=300_000)
+        )
+        await session.commit()
+    draft = await new_draft(client, quantities={"P001": 1})
+    path = f"/api/v1/orders/draft/{draft['draft_order_id']}"
+    large = {"quantities": {"P001": 10_000}}
+    for method, url, body in (
+        ("POST", "/api/v1/orders/draft", {"store_id": STORE, **large}),
+        ("PATCH", path, large),
+        ("POST", f"{path}/risk", large),
+    ):
+        response = await client.request(method, url, headers=OWNER, json=body)
+        assert response.status_code == 422
+        assert response.json()["detail"]["code"] == "total_too_large"
+    saved = (await client.get(path, headers=OWNER)).json()
+    assert (saved["version"], saved["total_amount"], saved["items"][0]["quantity"]) == (
+        1,
+        300_000,
+        1,
+    )
+
+
+# ── drafts from a reference date ─────────────────────────────────────────
+
+
+async def test_a_reference_date_draft_keeps_that_days_sales_as_the_baseline(client):
+    """An agent proposal ("like last Tuesday") is a recommendation, not a manual plan."""
+
+    plain = await new_draft(client, reference_date="2025-03-04")
+    assert plain["baseline_source"] == "recommendation"
+    assert plain["option_id"] == "option_reference"
+    assert plain["option_label"] == "2025-03-04 판매 기준"
+    sold = {item["product_id"]: item["quantity"] for item in plain["items"]}
+    assert all(item["baseline_quantity"] == item["quantity"] for item in plain["items"])
+
+    first = next(iter(sold))
+    edited = await new_draft(
+        client, reference_date="2025-03-04", quantities={**sold, first: sold[first] * 2}
+    )
+    lines = {item["product_id"]: item for item in edited["items"]}
+    assert lines[first]["quantity"] == sold[first] * 2
+    assert lines[first]["baseline_quantity"] == sold[first]
+
+    checked = await client.post(
+        f"/api/v1/orders/draft/{edited['draft_order_id']}/risk", headers=OWNER
+    )
+    risk = checked.json()["risk"]
+    assert risk["level"] == "MEDIUM"
+    assert [item["risk_type"] for item in risk["items"]] == ["WASTE"]
+    assert risk["items"][0]["expected_quantity"] == sold[first]
+
+
+async def test_a_reference_date_draft_rejects_what_it_cannot_resolve(client):
+    async def create(**body):
+        return await client.post(
+            "/api/v1/orders/draft", headers=OWNER, json={"store_id": STORE, **body}
+        )
+
+    both = await create(option_id="option_last_week", reference_date="2025-03-04")
+    assert (both.status_code, both.json()["detail"]["code"]) == (422, "ambiguous_baseline")
+
+    no_sales = await create(reference_date="2024-01-01")
+    assert (no_sales.status_code, no_sales.json()["detail"]["code"]) == (404, "option_not_found")
+
+    not_a_date = await create(reference_date="last tuesday")
+    assert not_a_date.status_code == 422
+
+    outside = await create(reference_date="2025-03-04", quantities={"P010": 5})
+    assert outside.status_code == 422
+    assert outside.json()["detail"]["code"] in {"item_not_in_option", "not_orderable"}

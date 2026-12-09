@@ -945,6 +945,10 @@ async def scenario_duplicate_guard(client: httpx.AsyncClient, run: Run) -> None:
     if not run.demo_tools:
         report.skip("3-4", title, "서버 설정이 DEMO_TOOLS=false 이라 저장 장애 시연을 건너뜁니다.")
         return
+    if run.llm_mode == "live":
+        # The fault header is a demo tool: a server on a live LLM ignores it.
+        report.skip("3-4", title, "서버 설정이 LLM_MODE=live 이라 저장 장애 시연을 건너뜁니다.")
+        return
     report.step("3-4", title)
     other, passed_over = await draft_outside_window(api, plans)
     other_id = other.get("draft_order_id")

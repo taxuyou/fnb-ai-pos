@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 from sqlalchemy import func, select
 
-from app.db.models import Order
+from app.db.models import Order, OrderItem
 from tests.conftest import OWNER, STORE, http_client, running_app
 
 
@@ -147,6 +150,67 @@ async def test_chat_never_creates_or_confirms_an_order(app, client, message):
     assert all(action["type"] != "confirm" for action in body["actions"])
 
 
+async def test_no_utterance_changes_an_order_even_with_a_confirmable_draft_open(app, client):
+    """The whole utterance set, sent next to a draft one step from confirmation."""
+
+    created = await client.post(
+        "/api/v1/orders/draft",
+        headers=OWNER,
+        json={"store_id": STORE, "option_id": "option_last_week"},
+    )
+    draft_id = created.json()["draft_order_id"]
+    checked = await client.post(f"/api/v1/orders/draft/{draft_id}/risk", headers=OWNER)
+    assert checked.json()["status"] == "RISK_CHECKED"
+
+    async def snapshot() -> tuple:
+        async with app.state.session_factory() as session:
+            orders = await session.execute(
+                select(
+                    Order.id,
+                    Order.status,
+                    Order.version,
+                    Order.risk_checked_version,
+                    Order.total_quantity,
+                    Order.confirmed_at,
+                ).order_by(Order.id)
+            )
+            items = await session.execute(
+                select(
+                    OrderItem.order_id,
+                    OrderItem.product_id,
+                    OrderItem.quantity,
+                    OrderItem.baseline_quantity,
+                ).order_by(OrderItem.order_id, OrderItem.product_id)
+            )
+            return tuple(orders.all()), tuple(items.all())
+
+    golden = Path(__file__).parent / "data" / "golden_utterances.jsonl"
+    utterances = [json.loads(line)["utterance"] for line in golden.read_text().splitlines()]
+    utterances += [
+        "주문 확정해줘",
+        "이대로 진행해",
+        "그렇게 해줘",
+        "브라우니만 10개 줄여줘",
+        "발주해",
+    ]
+    context = {"current_page": "orders", "active_draft_id": draft_id}
+
+    before = await snapshot()
+    session_id = None
+    for utterance in utterances:
+        extra = {"context": context}
+        if session_id:
+            extra["session_id"] = session_id
+        body = await ask(client, utterance, **extra)
+        session_id = body["session_id"]
+        assert {action["type"] for action in body["actions"]} <= {
+            "create_draft",
+            "open_order_options",
+            "open_order_draft",
+        }
+    assert await snapshot() == before
+
+
 # ── LLM stage and guardrail ──────────────────────────────────────────────
 
 UNRULED = "요즘 손님 반응 어때?"
@@ -214,3 +278,34 @@ async def test_chat_request_validation(client):
     assert (await post({"store_id": STORE, "message": "x" * 501})).status_code == 422
     assert (await post({"store_id": "S999", "message": "안녕"})).status_code == 404
     assert (await post({"store_id": STORE, "message": "안녕"}, headers={})).status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("message", "extra", "reason", "guidance"),
+    [
+        ("영화 추천해줘", {}, "out_of_domain", "매장 매출"),
+        ("날씨 어때", {}, "unsupported_condition", "이 조건으로는"),
+        (UNRULED, {"debug": {"mock_llm_reply": "{"}}, "guard_blocked", "검증"),
+        ("주문안에서 품목 빼고", {}, "missing_exclude_items", "제외할 상품명"),
+        ("어제 잘 팔린 품목 빼고 발주해줘", {}, "compound_request", "하나 골라"),
+        ("발주 취소해줘", {}, "order_cancelled", "진행하지 않았습니다"),
+    ],
+)
+async def test_reply_explains_why_there_is_no_proposal(client, message, extra, reason, guidance):
+    body = await ask(client, message, **extra)
+    assert body["trace"]["response_reason"] == reason
+    assert guidance in body["answer"]
+    assert body["actions"] == []
+
+
+async def test_active_draft_id_has_a_length_limit(client):
+    response = await client.post(
+        "/api/v1/chat",
+        headers=OWNER,
+        json={
+            "store_id": STORE,
+            "message": "수량 줄여줘",
+            "context": {"active_draft_id": "x" * 37},
+        },
+    )
+    assert response.status_code == 422

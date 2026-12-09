@@ -27,6 +27,7 @@ router = APIRouter(prefix="/api/v1", tags=["chat"])
 class ChatContext(BaseModel):
     # The screen the message was sent from, e.g. "orders", "sales", "inventory".
     current_page: str | None = Field(default=None, max_length=40)
+    active_draft_id: str | None = Field(default=None, max_length=36)
 
 
 class ChatDebug(BaseModel):
@@ -76,7 +77,7 @@ async def chat(
             store_id=body.store_id,
             message=body.message.strip(),
             session_id=session_id,
-            context=body.context.model_dump() if body.context else None,
+            context=body.context.model_dump(exclude_unset=True) if body.context else None,
         )
     finally:
         if override_token is not None:

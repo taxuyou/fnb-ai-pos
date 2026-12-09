@@ -10,9 +10,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.base import pct_change
-from app.agents.production_agent import LEAD_TIME_HOURS, assess_cover
+from app.agents.production_agent import (
+    LEAD_TIME_HOURS,
+    NON_PRODUCTION_CATEGORIES,
+    assess_cover,
+)
 from app.agents.sales_agent import CHANNEL_LABELS
-from app.api.deps import Actor, get_actor, get_session, require_store
+from app.api.deps import Actor, get_actor, get_session, require_store, require_store_owner
 from app.api.formatting import iso
 from app.db.models import Alert, AlertStatus, Store
 from app.repositories import catalog, sales
@@ -101,7 +105,9 @@ async def get_inventory(
                 "hours_of_cover": None if cover == float("inf") else round(cover, 1),
                 # Stock needed to last through the restock lead time at the recent pace.
                 "safety_stock_qty": math.ceil(pace * LEAD_TIME_HOURS),
-                "at_risk": cover < LEAD_TIME_HOURS,
+                # Supplies are not produced in store, so they carry no production risk.
+                "at_risk": product.category not in NON_PRODUCTION_CATEGORIES
+                and cover < LEAD_TIME_HOURS,
                 "updated_at": iso(snapshot.updated_at),
             }
         )
@@ -122,8 +128,8 @@ async def list_alerts(
 @router.post("/stores/{store_id}/alerts/scan")
 async def scan_alerts(
     request: Request,
+    _actor: Actor = Depends(require_store_owner),
     store: Store = Depends(require_store),
-    _actor: Actor = Depends(get_actor),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Check stock-out risk now and open alerts for newly at-risk products."""
@@ -136,7 +142,7 @@ async def scan_alerts(
 @router.post("/alerts/{alert_id}/ack")
 async def acknowledge_alert(
     alert_id: int,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_store_owner),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     alert = await session.get(Alert, alert_id)

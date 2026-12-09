@@ -18,6 +18,15 @@ class DecisionTrace:
     steps: list[dict[str, Any]] = field(default_factory=list)
     llm: dict[str, Any] | None = None
     agent: str | None = None
+    model: str | None = None
+    prompt_version: str | None = None
+    rules_version: str | None = None
+    matched_rules: list[str] = field(default_factory=list)
+    stage_durations_ms: dict[str, float] = field(default_factory=dict)
+    response_reason: str | None = None
+    active_draft_id: str | None = None
+    # Conditions that were recognised but not applied (see ``AgentReply.ignored_params``).
+    ignored_params: list[dict[str, Any]] = field(default_factory=list)
 
     def step(self, stage: str, outcome: str, detail: str = "") -> None:
         """Append one classification stage: ``outcome`` is match, skip or block."""
@@ -30,7 +39,15 @@ class DecisionTrace:
             "resolved_query": self.resolved_query,
             "steps": self.steps,
             "llm": self.llm,
+            "model": self.model,
+            "prompt_version": self.prompt_version,
+            "rules_version": self.rules_version,
+            "matched_rules": self.matched_rules,
+            "stage_durations_ms": self.stage_durations_ms,
+            "response_reason": self.response_reason,
+            "active_draft_id": self.active_draft_id,
             "agent": self.agent,
+            "ignored_params": self.ignored_params,
         }
 
 
@@ -44,3 +61,5 @@ class IntentResult:
     params: dict[str, Any] = field(default_factory=dict)
     resolved_query: str = ""
     trace: DecisionTrace | None = None
+    # Conditions the classifier saw in the query but no agent supports.
+    ignored_params: list[dict[str, Any]] = field(default_factory=list)

@@ -53,6 +53,9 @@ const SUGGESTIONS = {
   ],
 };
 const UNRULED_QUESTION = "요즘 손님 반응 어때?";
+const MAX_ORDER_QUANTITY = 10000;
+const GUARD_EXPIRED_TEXT =
+  "중복 방지 창이 해제되었습니다. 같은 내용의 새 초안 발주가 가능합니다 (확정된 초안은 다시 확정할 수 없습니다).";
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 const query = new URLSearchParams(location.search);
@@ -65,6 +68,8 @@ const state = {
   inventory: null,
   alerts: [],
   recentOrders: [],
+  workspace: "loading", // loading | ready | error — of the store's inventory, options, alerts, orders
+  salesLoading: false,
   options: null,
   previewOptionId: "option_last_week",
   draft: null,
@@ -112,7 +117,9 @@ const shortDate = (isoStr) => {
   return parts.length === 3 ? `${parts[1]}/${parts[2]}` : String(isoStr);
 };
 const signed = (value) =>
-  value === null || value === undefined ? "-" : `${value > 0 ? "+" : ""}${value}%`;
+  value === null || value === undefined
+    ? "-"
+    : `${value > 0 ? "+" : ""}${Number(value).toFixed(1)}%`;
 const compactMan = (value) => {
   if (value >= 10000) return `${Math.round(value / 10000).toLocaleString("ko-KR")}만`;
   return num(value);
@@ -272,10 +279,16 @@ function updateCountdowns() {
         textNode.textContent = `중복 방지 해제까지 ${rem.toFixed(1)}초 / ${state.ttlSeconds}초`;
         barNode.style.width = `${Math.min((rem / state.ttlSeconds) * 100, 100)}%`;
       } else {
-        textNode.textContent = "중복 방지 창이 해제되었습니다 (재확정 가능)";
+        textNode.textContent = GUARD_EXPIRED_TEXT;
         barNode.style.width = "0%";
       }
     }
+  }
+  const outcomeCountdown = $("outcome-countdown");
+  if (outcomeCountdown && state.outcome && state.outcome.expiresAt) {
+    const rem = Math.max((state.outcome.expiresAt - now) / 1000, 0);
+    outcomeCountdown.textContent =
+      rem > 0 ? `중복 방지 해제까지 ${rem.toFixed(1)}초` : GUARD_EXPIRED_TEXT;
   }
   const inlineGuard = $("guard-inline");
   if (inlineGuard && state.draft) {
@@ -319,9 +332,14 @@ function renderTopbar() {
 
 function renderChatContext() {
   const meta = VIEW_META[state.view] || VIEW_META.orders;
+  const draftId = activeDraftId();
   $("chat-context").textContent = meta.page
     ? `context.current_page = "${meta.page}"`
     : "context.current_page = (없음)";
+  const pill = $("chat-draft");
+  pill.hidden = !draftId;
+  pill.textContent = draftId ? `draft=${shortId(draftId)}` : "";
+  pill.title = draftId ? `context.active_draft_id = ${draftId}` : "";
   const chips = SUGGESTIONS[state.view] || SUGGESTIONS.orders;
   $("suggestions").replaceChildren(
     ...chips.map((text) =>
@@ -353,7 +371,8 @@ async function showView(name, { refresh = true } = {}) {
   }
   renderTopbar();
   renderChatContext();
-  if (refresh) {
+  // The orders view is never shown on data that was not loaded for this store.
+  if (refresh || (name === "orders" && state.workspace !== "ready")) {
     if (name === "orders") await loadStoreWorkspace();
     else if (name === "sales") await loadSales();
     else if (name === "hq") await loadHq();
@@ -373,6 +392,25 @@ function inventoryByProduct() {
   return Object.fromEntries(items.map((item) => [item.product_id, item]));
 }
 
+// The draft a chat message may refer to: one of this store that can still be edited.
+function activeDraftId() {
+  const draft = state.draft;
+  if (!draft || draft.store_id !== state.storeId || draft.status === "CONFIRMED") return null;
+  return draft.draft_order_id;
+}
+
+// What an empty list means right now: still loading, failed, or really empty.
+function emptyText(whenEmpty) {
+  if (state.workspace === "loading") return "불러오는 중입니다.";
+  if (state.workspace === "error") return "불러오지 못했습니다. 잠시 후 다시 시도해 주세요.";
+  return whenEmpty;
+}
+
+// A draft typed in without a recommendation: its baseline is the first input, not demand.
+function isManualDraft(draft) {
+  return Boolean(draft && draft.baseline_source === "manual");
+}
+
 function activePreviewOption() {
   if (!state.options || !state.options.options.length) return null;
   return (
@@ -389,17 +427,22 @@ async function loadStoreWorkspace() {
     api("GET", `/api/v1/stores/${id}/alerts`),
     api("GET", `/api/v1/orders/${id}`),
   ]);
+  if (id !== state.storeId) return;
   if (inv.ok) state.inventory = inv.data;
   if (opts.ok) state.options = opts.data;
   if (alts.ok) state.alerts = alts.data.alerts || [];
   if (recent.ok) state.recentOrders = recent.data.orders || [];
+  const failed = [inv, opts, alts, recent].find((result) => !result.ok);
+  state.workspace = failed ? "error" : "ready";
+  if (failed) showToast("ERROR", "점포 데이터 조회 실패", errorText(failed));
   renderOrdersView();
   renderTopbar();
 }
 
 async function refreshRecentOrders() {
-  const res = await api("GET", `/api/v1/orders/${state.storeId}`);
-  if (res.ok) {
+  const id = state.storeId;
+  const res = await api("GET", `/api/v1/orders/${id}`);
+  if (res.ok && id === state.storeId) {
     state.recentOrders = res.data.orders || [];
     renderRecentOrders();
   }
@@ -419,7 +462,10 @@ async function loadOptions() {
 
 function adoptDraft(order) {
   state.draft = order;
-  if (order.option_id) state.previewOptionId = order.option_id;
+  const listed = ((state.options && state.options.options) || []).some(
+    (option) => option.option_id === order.option_id,
+  );
+  if (listed) state.previewOptionId = order.option_id;
   const guard = order.workflow && order.workflow.duplicate_guard;
   if (guard) {
     if (guard.active) {
@@ -432,12 +478,14 @@ function adoptDraft(order) {
     }
   }
   renderOrdersView();
+  renderChatContext();
   updateCountdowns();
 }
 
-async function createDraft({ optionId, quantities } = {}) {
+async function createDraft({ optionId, referenceDate, quantities } = {}) {
   const body = { store_id: state.storeId };
   if (optionId) body.option_id = optionId;
+  else if (referenceDate) body.reference_date = referenceDate;
   if (quantities) body.quantities = quantities;
   const result = await api("POST", "/api/v1/orders/draft", { body });
   if (!result.ok) {
@@ -470,6 +518,7 @@ async function editQuantities(quantities) {
   }
   state.outcome = null;
   adoptDraft(result.data);
+  refreshRecentOrders();
   return result;
 }
 
@@ -485,6 +534,7 @@ async function checkRisk() {
   }
   state.outcome = null;
   adoptDraft(result.data);
+  refreshRecentOrders();
   return result;
 }
 
@@ -512,10 +562,7 @@ async function confirmDraft({ fault = false } = {}) {
     const guardFp = data.order.workflow.duplicate_guard.fingerprint;
     state.guard = { fingerprint: guardFp, expiresAt };
     const msg = `같은 주문안이 이미 확정되어 있습니다 (원 주문 ${original}). 이 요청은 저장하지 않았습니다.`;
-    state.outcome = {
-      kind: "DUPLICATE",
-      text: `DUPLICATE — ${msg} (남은 ${Number(data.retry_after_seconds || 0).toFixed(1)}초)`,
-    };
+    state.outcome = { kind: "DUPLICATE", text: `DUPLICATE — ${msg}`, expiresAt };
     showToast("DUPLICATE", "중복 확정 차단 (DUPLICATE)", msg, { duplicateExpiresAt: expiresAt });
   } else {
     const msg = `주문 ${shortId(id)} 확정 저장 완료. ${state.ttlSeconds}초 동안 동일 주문안 재확정은 DUPLICATE로 차단됩니다.`;
@@ -601,9 +648,9 @@ function renderOrderHeaderAndProgress() {
   const draft = state.draft;
   if (draft) {
     $("order-title").textContent = `발주 초안 · ${shortId(draft.draft_order_id)}`;
-    $("order-sub").textContent = draft.option_label
-      ? `기준: ${draft.option_label} · 수정 시 DRAFT 복귀`
-      : "직접 구성한 발주안 · 위험 재계산 후 확정";
+    $("order-sub").textContent = isManualDraft(draft)
+      ? "직접 입력한 발주안 · 기준 수량은 처음 입력한 값(수요 추정 아님)"
+      : `기준: ${draft.option_label || "추천안"} · 수정 시 DRAFT 복귀`;
   } else {
     $("order-title").textContent = "발주안";
     const preview = activePreviewOption();
@@ -631,7 +678,7 @@ function renderOptions() {
   const box = $("options");
   box.replaceChildren();
   if (!state.options || !state.options.options.length) {
-    box.append(h("div", { class: "empty-cell" }, "표시할 추천안이 없습니다."));
+    box.append(h("div", { class: "empty-cell" }, emptyText("표시할 추천안이 없습니다.")));
     return;
   }
   const activeId = state.draft ? state.draft.option_id : state.previewOptionId;
@@ -681,6 +728,9 @@ function renderOptions() {
 }
 
 function renderOrderTable() {
+  const manual = isManualDraft(state.draft);
+  $("th-baseline").textContent = manual ? "처음 입력" : "추천";
+  $("th-ratio").textContent = manual ? "처음 대비" : "추천 대비";
   const tbody = $("order-table").querySelector("tbody");
   const invMap = inventoryByProduct();
   const draft = state.draft;
@@ -699,7 +749,7 @@ function renderOrderTable() {
 
   if (!items.length) {
     tbody.replaceChildren(
-      h("tr", {}, h("td", { colspan: "8", class: "empty-cell" }, "표시할 품목이 없습니다.")),
+      h("tr", {}, h("td", { colspan: "8", class: "empty-cell" }, emptyText("표시할 품목이 없습니다."))),
     );
     return;
   }
@@ -743,8 +793,10 @@ function renderOrderTable() {
         disabled: locked,
         "aria-label": `${item.product_name} 발주 수량`,
         "data-product": item.product_id,
+        max: String(MAX_ORDER_QUANTITY),
         onchange: (event) => {
-          const val = Math.max(0, Math.floor(Number(event.target.value) || 0));
+          const typed = Math.floor(Number(event.target.value) || 0);
+          const val = Math.min(MAX_ORDER_QUANTITY, Math.max(0, typed));
           editQuantities({ [item.product_id]: val });
         },
       });
@@ -763,7 +815,7 @@ function renderOrderTable() {
         "button",
         {
           type: "button",
-          disabled: locked,
+          disabled: locked || item.quantity >= MAX_ORDER_QUANTITY,
           "aria-label": `${item.product_name} 수량 증가`,
           "data-step-inc": item.product_id,
           onclick: () => editQuantities({ [item.product_id]: item.quantity + 1 }),
@@ -826,7 +878,13 @@ function renderOrderFooter() {
         "div",
         { class: "order-banner" },
         badge("위험 재계산 전", "muted"),
-        h("span", {}, "추천 대비 80% 미만은 품절 위험, 130% 초과는 폐기 위험으로 서버가 판정합니다."),
+        h(
+          "span",
+          {},
+          isManualDraft(draft)
+            ? "직접 입력한 발주안은 처음 입력한 수량의 80% 미만·130% 초과만 표시합니다. 수요 추정에 근거한 판정이 아닙니다."
+            : "추천 대비 80% 미만은 품절 위험, 130% 초과는 폐기 위험으로 서버가 판정합니다.",
+        ),
         h("span", { class: "guard-inline", id: "guard-inline", hidden: true }),
       ),
     );
@@ -834,7 +892,14 @@ function renderOrderFooter() {
 
   if (state.outcome) {
     foot.append(
-      h("div", { class: `order-banner ${state.outcome.kind}` }, state.outcome.text),
+      h(
+        "div",
+        { class: `order-banner ${state.outcome.kind}` },
+        h("span", {}, state.outcome.text),
+        state.outcome.expiresAt
+          ? h("span", { class: "outcome-countdown", id: "outcome-countdown" })
+          : null,
+      ),
     );
   }
 
@@ -899,7 +964,9 @@ function renderOrderFooter() {
 function renderAlerts() {
   const list = $("alerts");
   if (!state.alerts.length) {
-    list.replaceChildren(h("li", { class: "empty-cell" }, "현재 품절 위험 알림이 없습니다."));
+    list.replaceChildren(
+      h("li", { class: "empty-cell" }, emptyText("현재 품절 위험 알림이 없습니다.")),
+    );
     return;
   }
   list.replaceChildren(
@@ -975,7 +1042,11 @@ function renderRecentOrders() {
   const tbody = $("recent-orders").querySelector("tbody");
   if (!state.recentOrders.length) {
     tbody.replaceChildren(
-      h("tr", {}, h("td", { colspan: "5", class: "empty-cell" }, "최근 발주 내역이 없습니다.")),
+      h(
+        "tr",
+        {},
+        h("td", { colspan: "5", class: "empty-cell" }, emptyText("최근 발주 내역이 없습니다.")),
+      ),
     );
     return;
   }
@@ -987,6 +1058,12 @@ function renderRecentOrders() {
           : order.status === "RISK_CHECKED"
             ? "accent"
             : "muted";
+      const when =
+        order.status === "CONFIRMED"
+          ? { label: "확정", at: order.confirmed_at }
+          : order.status === "RISK_CHECKED"
+            ? { label: "위험 점검", at: order.risk_checked_at }
+            : { label: "초안 생성", at: order.created_at };
       return h(
         "tr",
         {
@@ -1004,7 +1081,7 @@ function renderRecentOrders() {
         h("td", { title: order.status }, badge(STATUS_KR[order.status] || order.status, kind)),
         h("td", { class: "num" }, `${num(order.total_quantity)}개`),
         h("td", { class: "num" }, won(order.total_amount)),
-        h("td", { class: "mono", title: dateTime(order.confirmed_at || order.created_at) }, shortDateTime(order.confirmed_at || order.created_at)),
+        h("td", { class: "mono", title: `${when.label} ${dateTime(when.at)}` }, shortDateTime(when.at)),
       );
     }),
   );
@@ -1014,10 +1091,13 @@ function renderRecentOrders() {
 
 async function loadSales() {
   const id = state.storeId;
+  state.salesLoading = true;
   const [summary, overview] = await Promise.all([
     api("GET", `/api/v1/stores/${id}/sales/summary`),
     api("GET", `/api/v1/stores/${id}/sales/overview?days=14`),
   ]);
+  if (id !== state.storeId) return;
+  state.salesLoading = false;
   if (summary.ok) state.salesSummary = summary.data;
   if (overview.ok) state.salesOverview = overview.data;
   renderSalesView();
@@ -1029,7 +1109,18 @@ function renderSalesView() {
   const ov = state.salesOverview;
   const kpiBox = $("sales-kpis");
   if (!s || !ov) {
-    kpiBox.replaceChildren(h("div", { class: "empty-cell" }, "매출 데이터가 없습니다."));
+    kpiBox.replaceChildren(
+      h(
+        "div",
+        { class: "empty-cell" },
+        state.salesLoading ? "매출 데이터를 불러오는 중입니다." : "매출 데이터가 없습니다.",
+      ),
+    );
+    $("sales-chart-sub").textContent = "";
+    $("sales-chart").replaceChildren();
+    for (const id of ["sales-table", "channel-table", "top-table"]) {
+      $(id).querySelector("tbody").replaceChildren();
+    }
     return;
   }
 
@@ -1603,6 +1694,33 @@ function buildTraceDrawer(data, call) {
     );
   }
 
+  // Which rules matched, which versions decided, and how long each stage took.
+  const meta = [];
+  if ((trace.matched_rules || []).length) meta.push(`규칙 후보 ${trace.matched_rules.join(" › ")}`);
+  if (trace.rules_version) meta.push(`rules ${trace.rules_version}`);
+  if (llm && llm.called) meta.push(`prompt ${trace.prompt_version} · model ${trace.model}`);
+  const durations = Object.entries(trace.stage_durations_ms || {})
+    .map(([stage, ms]) => `${stage} ${Number(ms).toFixed(1)}ms`)
+    .join(" · ");
+  if (durations) meta.push(durations);
+  if (meta.length) {
+    children.push(
+      h("div", { class: "trace-meta" }, ...meta.map((text) => h("span", {}, text))),
+    );
+  }
+  if ((trace.ignored_params || []).length) {
+    children.push(
+      h(
+        "div",
+        { class: "trace-ignored" },
+        h("strong", {}, "적용하지 않은 조건"),
+        ...trace.ignored_params.map((entry) =>
+          h("span", {}, `${entry.name}${entry.value !== undefined && entry.value !== null ? ` = ${JSON.stringify(entry.value)}` : ""}`),
+        ),
+      ),
+    );
+  }
+
   if (llm && llm.guard) {
     const passed = llm.guard.verdict === "PASS";
     children.push(
@@ -1655,13 +1773,17 @@ function makeActionButton(action) {
         "data-action": "create_draft",
         onclick: async () => {
           if (state.view !== "orders") await showView("orders", { refresh: false });
-          await createDraft({ optionId: action.option_id, quantities: action.quantities });
+          await createDraft({
+            optionId: action.option_id,
+            referenceDate: action.reference_date,
+            quantities: action.quantities,
+          });
         },
       },
       action.label,
     );
   }
-  if (action.type === "open_order_options" || action.type === "open_order_draft") {
+  if (action.type === "open_order_options") {
     return h(
       "button",
       {
@@ -1675,7 +1797,47 @@ function makeActionButton(action) {
       action.label,
     );
   }
+  if (action.type === "open_order_draft") {
+    return h(
+      "button",
+      {
+        type: "button",
+        "data-action": action.type,
+        onclick: () => openOrderDraft(action),
+      },
+      action.label,
+    );
+  }
   return null;
+}
+
+// Bring the order card into view and put the cursor on the quantity to change.
+async function openOrderDraft(action) {
+  if (state.view !== "orders") await showView("orders", { refresh: false });
+  const wanted = action.draft_order_id;
+  if (wanted && (!state.draft || state.draft.draft_order_id !== wanted)) {
+    const res = await api("GET", `/api/v1/orders/draft/${wanted}`);
+    if (res.ok && res.data.store_id === state.storeId) {
+      state.outcome = null;
+      adoptDraft(res.data);
+    }
+  }
+  if (!state.options) await loadOptions();
+  const card = document.querySelector(".order-card");
+  if (!card) return;
+  card.scrollIntoView({ block: "start", behavior: "smooth" });
+  const inputs = [...card.querySelectorAll("input[data-product]:not([disabled])")];
+  const target = inputs.find((input) => input.dataset.product === action.product_id) || inputs[0];
+  if (target) {
+    target.focus({ preventScroll: true });
+    target.select();
+  } else {
+    const create = $("create-default-draft") || card;
+    create.focus({ preventScroll: true });
+  }
+  card.classList.remove("flash");
+  void card.offsetWidth; // restart the highlight when the button is pressed again
+  card.classList.add("flash");
 }
 
 function appendChatMessage(kind, text, { contextTag = "", actions = [], data = null, call = null, expandTrace = false } = {}) {
@@ -1728,6 +1890,7 @@ async function sendChat(message, { pageOverride = undefined, replyOverride = und
 
   const ctxParts = [];
   if (page) ctxParts.push(`page=${page}`);
+  if (activeDraftId()) ctxParts.push(`draft=${shortId(activeDraftId())}`);
   if (replyKey) {
     const opt = [...replySelect.options].find((o) => o.value === replyKey);
     ctxParts.push(`mock=${opt ? opt.text : replyKey}`);
@@ -1735,7 +1898,11 @@ async function sendChat(message, { pageOverride = undefined, replyOverride = und
   appendChatMessage("user", message, { contextTag: ctxParts.join(" · ") });
 
   const body = { store_id: state.storeId, message, session_id: state.sessionId };
-  if (page) body.context = { current_page: page };
+  // The console knows which draft is open: say so every time, null included, so the
+  // server does not carry an earlier draft forward into this turn.
+  const context = { active_draft_id: activeDraftId() };
+  if (page) context.current_page = page;
+  body.context = context;
   if (replyKey) body.debug = { mock_llm_reply: LLM_REPLIES[replyKey] };
 
   const result = await api("POST", "/api/v1/chat", { body });
@@ -1783,8 +1950,8 @@ const runOffset = () => Math.floor(Date.now() / 1000) % 49;
 const currentPlan = () =>
   Object.fromEntries(state.draft.items.map((item) => [item.product_id, item.quantity]));
 
-async function draftCheckConfirm(quantities, { fault = false } = {}) {
-  await createDraft({ quantities });
+async function draftCheckConfirm(quantities, { fault = false, referenceDate = undefined } = {}) {
+  await createDraft({ referenceDate, quantities });
   await checkRisk();
   return confirmDraft({ fault });
 }
@@ -1863,7 +2030,10 @@ const SCENARIOS = {
       );
       const proposed = proposal.data.actions.find((action) => action.type === "create_draft");
       await step(run, 2, "제안을 초안으로 만들어 수량을 다듬고 확정합니다. 30초 창이 열립니다.", async () => {
-        await createDraft({ quantities: proposed.quantities });
+        await createDraft({
+          referenceDate: proposed.reference_date,
+          quantities: proposed.quantities,
+        });
         const [first, second] = state.draft.items;
         const offset = runOffset();
         await editQuantities({
@@ -1875,13 +2045,16 @@ const SCENARIOS = {
       });
       const plan = currentPlan();
       const vary = state.draft.items[2].product_id;
+      const referenceDate = proposed.reference_date;
       await step(run, 3, "같은 초안을 바로 다시 확정 → DUPLICATE, 저장하지 않습니다.", () => confirmDraft());
-      await step(run, 4, "같은 품목·수량으로 새 초안을 만들어도 DUPLICATE 입니다.", () => draftCheckConfirm(plan));
+      await step(run, 4, "같은 품목·수량으로 새 초안을 만들어도 DUPLICATE 입니다.", () =>
+        draftCheckConfirm(plan, { referenceDate }),
+      );
       await step(run, 5, "수량이 하나라도 다르면 다른 주문안입니다 → CONFIRMED.", () =>
-        draftCheckConfirm({ ...plan, [vary]: plan[vary] + 1 }),
+        draftCheckConfirm({ ...plan, [vary]: plan[vary] + 1 }, { referenceDate }),
       );
       await step(run, 6, "저장이 실패하면 503. 롤백되고 중복 방지 창도 해제됩니다.", () =>
-        draftCheckConfirm({ ...plan, [vary]: plan[vary] + 2 }, { fault: true }),
+        draftCheckConfirm({ ...plan, [vary]: plan[vary] + 2 }, { fault: true, referenceDate }),
       );
       await step(run, 7, "그래서 같은 초안의 재시도는 막히지 않습니다 → CONFIRMED.", () => confirmDraft());
     },
@@ -1921,6 +2094,7 @@ async function runScenario(id) {
   state.outcome = null;
   clearToasts();
   clearChat();
+  renderChatContext();
 
   document.body.dataset.running = "true";
   document.body.dataset.scenario = id;
@@ -1983,12 +2157,25 @@ async function init() {
     state.storeId = event.target.value;
     state.draft = null;
     state.outcome = null;
+    state.guard = null;
+    state.inventory = null;
+    state.options = null;
+    state.alerts = [];
+    state.recentOrders = [];
+    state.previewOptionId = "option_last_week";
+    state.workspace = "loading";
     state.salesSummary = null;
     state.salesOverview = null;
+    state.salesLoading = state.view === "sales";
     clearToasts();
     clearChat();
-    if (state.view === "sales") await loadSales();
-    else await loadStoreWorkspace();
+    renderOrdersView();
+    renderSalesView();
+    renderTopbar();
+    renderChatContext();
+    const loads = [loadStoreWorkspace()];
+    if (state.view === "sales") loads.push(loadSales());
+    await Promise.all(loads);
   });
   $("scan-alerts").addEventListener("click", () => scanAlerts());
   $("hq-refresh").addEventListener("click", () => loadHq());
@@ -2026,7 +2213,7 @@ async function init() {
     renderEnv(health.data);
     const scripted = health.data.llm_mode === "mock" && health.data.demo_tools;
     $("llm-reply").disabled = !scripted;
-    $("fault").disabled = !health.data.demo_tools;
+    $("fault").disabled = !(health.data.demo_tools && health.data.llm_mode !== "live");
     const guardBtn = document.querySelector('[data-scenario="guardrail"]');
     if (guardBtn) guardBtn.hidden = !scripted;
   }

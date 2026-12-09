@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import OrderItem
 from app.workflows.order_approval import (
@@ -75,6 +76,7 @@ def test_a_zero_baseline_is_treated_as_one():
 async def test_a_new_draft_starts_in_draft_with_names_and_prices_from_the_catalog(approval):
     order = await approval.create_draft(store_id=STORE, quantities=PLAN, created_by="owner-1")
     assert order.status == "DRAFT"
+    assert (order.baseline_source, order.version, order.risk_checked_version) == ("manual", 1, None)
     assert order.risk_level is None
     assert [(item.product_id, item.quantity, item.baseline_quantity) for item in order.items] == [
         ("P001", 100, 100),
@@ -92,6 +94,7 @@ async def test_a_new_draft_starts_in_draft_with_names_and_prices_from_the_catalo
         ({"P999": 1}, "unknown_product"),
         ({"P010": 1}, "not_orderable"),  # a drink made in store, not ordered
         ({"P001": -1}, "negative_quantity"),
+        ({"P001": 10_001}, "quantity_too_large"),
     ],
 )
 async def test_invalid_draft_items_are_rejected(approval, quantities, code):
@@ -127,6 +130,7 @@ async def test_risk_check_moves_the_draft_to_risk_checked(approval):
     order, assessment = await approval.check_risk(order.id)
     assert order.status == "RISK_CHECKED"
     assert (order.risk_level, assessment.level) == ("LOW", "LOW")
+    assert order.version == order.risk_checked_version == 2
     assert order.risk_checked_at is not None
 
 
@@ -149,6 +153,8 @@ async def test_editing_returns_the_draft_to_draft_and_clears_the_risk_check(appr
     assert edited.status == "DRAFT"
     assert (edited.risk_level, edited.risk_summary, edited.risk_checked_at) == (None, None, None)
     assert edited.total_quantity == 140
+    assert edited.version == order.version + 1
+    assert edited.risk_checked_version is None
 
 
 async def test_a_draft_cannot_be_confirmed_without_a_risk_check(approval):
@@ -195,6 +201,7 @@ async def test_confirm_saves_the_order(approval):
     assert saved.status == "CONFIRMED"
     assert saved.confirmed_by == "owner-1"
     assert saved.confirmed_at is not None
+    assert (saved.version, saved.risk_checked_version) == (3, 2)
 
 
 async def test_a_confirmed_order_is_final(approval, clock):
@@ -229,13 +236,13 @@ async def test_the_same_plan_in_a_second_draft_within_30s_is_not_saved_twice(app
     await approval.confirm(first.id, confirmed_by="u")
 
     second = await risk_checked(approval)  # same store, same products, same quantities
-    clock.advance(30.0)  # the window is inclusive
+    clock.advance(29.0)
     outcome = await approval.confirm(second.id, confirmed_by="u")
     assert outcome.result == "DUPLICATE"
     assert outcome.original_order_id == first.id
     assert (await approval.get(second.id)).status == "RISK_CHECKED"
 
-    clock.advance(0.001)  # past the window: a deliberate repeat is allowed
+    clock.advance(1.0)  # the completed entry expires exactly at the TTL
     assert (await approval.confirm(second.id, confirmed_by="u")).result == "CONFIRMED"
 
 
@@ -272,6 +279,24 @@ async def test_a_rejected_confirm_leaves_no_guard_entry(approval):
     with pytest.raises(InvalidTransition):
         await approval.confirm(order.id, confirmed_by="u")
     assert len(approval.guard) == 0
+
+
+async def test_cancellation_during_rollback_releases_the_reservation(approval, monkeypatch):
+    order = await risk_checked(approval)
+
+    async def cancelled_rollback(session):
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AsyncSession, "rollback", cancelled_rollback)
+        with pytest.raises(asyncio.CancelledError):
+            await approval.confirm(order.id, confirmed_by="owner-1", simulate_save_failure=True)
+
+    assert approval.guard.lookup(approval.fingerprint_of(order)) is None
+    saved = await approval.get(order.id)
+    assert saved.status == "RISK_CHECKED"
+    assert saved.version == order.version
+    assert (await approval.confirm(order.id, confirmed_by="owner-1")).result == "CONFIRMED"
 
 
 async def test_two_simultaneous_confirms_save_exactly_one_order(approval):

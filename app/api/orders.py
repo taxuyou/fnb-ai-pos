@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any
+from datetime import date
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError, ValidatorFunctionWrapHandler, WrapValidator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -15,11 +16,13 @@ from app.api.deps import (
     get_session,
     get_settings,
     require_store,
+    require_store_owner,
 )
 from app.api.formatting import iso
 from app.config import Settings
 from app.db.models import Order, OrderStatus, Store
 from app.workflows.order_approval import (
+    MAX_ITEM_QUANTITY,
     ConfirmOutcome,
     OrderApprovalService,
     RiskAssessment,
@@ -35,14 +38,48 @@ ALLOWED_ACTIONS = {
     OrderStatus.CONFIRMED.value: [],
 }
 
-Quantities = dict[str, int]
+
+def _validate_quantities(value: Any, handler: ValidatorFunctionWrapHandler) -> dict[str, int]:
+    """Preserve the original error code for a negative quantity."""
+    try:
+        return handler(value)
+    except ValidationError as error:
+        issue = error.errors()[0]
+        if issue["type"] == "greater_than_equal":
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "negative_quantity",
+                    "message": f"수량은 0 이상이어야 합니다: {issue['loc'][0]}",
+                },
+            ) from error
+        if issue["type"] == "less_than_equal":
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "quantity_too_large",
+                    "message": (
+                        f"품목 수량은 {MAX_ITEM_QUANTITY:,}개 이하여야 합니다: {issue['loc'][0]}"
+                    ),
+                },
+            ) from error
+        raise
+
+
+Quantities = Annotated[
+    dict[str, Annotated[int, Field(ge=0, le=MAX_ITEM_QUANTITY)]],
+    WrapValidator(_validate_quantities),
+]
 
 
 class DraftCreateRequest(BaseModel):
     store_id: str
-    # Either take a recommended option as it is...
+    # Either take one of the recommended options...
     option_id: str | None = None
-    # ...or give explicit quantities (a manual plan, or an agent proposal).
+    # ...or what sold on one past day (an agent proposal such as "like last Tuesday")...
+    reference_date: date | None = None
+    # ...optionally with edited quantities. Quantities alone are a manual plan:
+    # there is no recommendation to compare them with.
     quantities: Quantities | None = Field(default=None, max_length=100)
 
 
@@ -70,7 +107,7 @@ def order_view(
     """Serialize an order together with its workflow state."""
 
     if risk is None and order.status != OrderStatus.DRAFT.value:
-        risk = assess_risk(order.items)
+        risk = assess_risk(order.items, order.baseline_source)
     fingerprint = approval.fingerprint_of(order)
     hit = approval.guard.lookup(fingerprint)
     return {
@@ -78,6 +115,8 @@ def order_view(
         "store_id": order.store_id,
         "option_id": order.option_id,
         "option_label": order.option_label,
+        "baseline_source": order.baseline_source,
+        "version": order.version,
         "status": order.status,
         "total_quantity": order.total_quantity,
         "total_amount": order.total_amount,
@@ -130,38 +169,55 @@ def order_view(
 async def create_draft(
     body: DraftCreateRequest,
     request: Request,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_store_owner),
     approval: OrderApprovalService = Depends(get_approval),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    """Create a draft from a recommended option or from explicit quantities."""
+    """Create a draft from a recommended option, a reference date, or explicit quantities."""
 
     await require_store(body.store_id, session)
+    if body.option_id is not None and body.reference_date is not None:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "ambiguous_baseline",
+                "message": "option_id와 reference_date는 함께 보낼 수 없습니다.",
+            },
+        )
+    order_agent = request.app.state.order_agent
     quantities = body.quantities
-    option_label = None
-    if body.option_id:
-        options = await request.app.state.order_agent.build_options(session, body.store_id)
-        option = options.find(body.option_id)
-        if option is None:
-            raise HTTPException(
-                status_code=404,
-                detail={"code": "option_not_found", "message": "추천안을 찾을 수 없습니다."},
-            )
-        option_label = option.label
+    option = None
+    if body.option_id is not None:
+        option = (await order_agent.build_options(session, body.store_id)).find(body.option_id)
+    elif body.reference_date is not None:
+        option = await order_agent.option_for_date(session, body.store_id, body.reference_date)
+    recommended = body.option_id is not None or body.reference_date is not None
+    if recommended and option is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "option_not_found", "message": "추천안을 찾을 수 없습니다."},
+        )
+    recommendation_quantities = None
+    if option is not None:
+        recommendation_quantities = {item.product_id: item.quantity for item in option.items}
         if quantities is None:
-            quantities = {item.product_id: item.quantity for item in option.items}
+            quantities = recommendation_quantities
     if not quantities:
         raise HTTPException(
             status_code=422,
-            detail={"code": "empty_items", "message": "option_id 또는 quantities가 필요합니다."},
+            detail={
+                "code": "empty_items",
+                "message": "option_id, reference_date 또는 quantities가 필요합니다.",
+            },
         )
     try:
         order = await approval.create_draft(
             store_id=body.store_id,
             quantities=quantities,
             created_by=actor.user_id,
-            option_id=body.option_id,
-            option_label=option_label,
+            option_id=option.option_id if option else None,
+            option_label=option.label if option else None,
+            recommendation_quantities=recommendation_quantities,
         )
     except WorkflowError as error:
         raise _workflow_http_error(error) from error
@@ -184,7 +240,7 @@ async def get_draft(
 async def edit_draft(
     draft_order_id: str,
     body: QuantitiesRequest,
-    _actor: Actor = Depends(get_actor),
+    _actor: Actor = Depends(require_store_owner),
     approval: OrderApprovalService = Depends(get_approval),
 ) -> dict[str, Any]:
     """Change quantities. The draft returns to DRAFT and must be risk-checked again."""
@@ -201,7 +257,7 @@ async def edit_draft(
 async def check_risk(
     draft_order_id: str,
     body: RiskRequest | None = None,
-    _actor: Actor = Depends(get_actor),
+    _actor: Actor = Depends(require_store_owner),
     approval: OrderApprovalService = Depends(get_approval),
 ) -> dict[str, Any]:
     """Recalculate shortage and waste risk; optionally edit quantities first."""
@@ -217,7 +273,7 @@ async def check_risk(
 async def confirm_order(
     body: ConfirmRequest,
     request: Request,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_store_owner),
     approval: OrderApprovalService = Depends(get_approval),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
@@ -227,7 +283,11 @@ async def confirm_order(
     with the remaining seconds instead of saving a second order.
     """
 
-    simulate_failure = settings.demo_tools and request.headers.get("X-Demo-Fault") == "save_error"
+    simulate_failure = (
+        settings.demo_tools
+        and settings.llm_mode.strip().lower() != "live"
+        and request.headers.get("X-Demo-Fault") == "save_error"
+    )
     try:
         outcome: ConfirmOutcome = await approval.confirm(
             body.draft_order_id,

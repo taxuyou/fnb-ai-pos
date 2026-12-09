@@ -12,6 +12,7 @@ import pytest
 
 from app.orchestration import rules
 from app.orchestration.intent import STAGE_ORDER, IntentClassifier, extract_params
+from app.services.llm import MockLLMGateway
 
 TODAY = date(2025, 3, 12)  # Wednesday
 
@@ -184,12 +185,12 @@ async def test_page_context_resolves_a_query_with_no_rule(classifier):
     )
 
 
-async def test_follow_up_on_the_orders_page_without_history_uses_the_page(classifier):
+async def test_follow_up_on_the_orders_page_without_history_needs_an_anchor(classifier):
     result = await classify(classifier, "왜?", context=ORDERS_PAGE)
     assert (result.intent, result.source, result.sub_intent) == (
-        "ORDER",
-        "CONTEXT",
-        "ORDER_RATIONALE",
+        "FAQ",
+        "FALLBACK",
+        None,
     )
 
 
@@ -271,10 +272,232 @@ def test_sales_parameters():
 
 
 def test_exclude_item_parameters():
-    params = extract_params("전주 주문안에서 냅킨만 빼고", "order_exclude_item", TODAY)
-    assert params == {"base_option": "last_week", "exclude_items": ["냅킨"]}
+    params = extract_params(
+        "전주 주문안에서 냅킨만 빼고",
+        "order_exclude_item",
+        TODAY,
+        products=[{"name": "종이 냅킨 200매"}],
+    )
+    assert params == {"base_option": "last_week", "exclude_items": ["종이 냅킨 200매"]}
 
 
 def test_exclude_item_from_the_two_week_option():
-    params = extract_params("2주 전 주문에서 소금빵은 제외해줘", "order_exclude_item", TODAY)
+    params = extract_params(
+        "2주 전 주문에서 소금빵은 제외해줘",
+        "order_exclude_item",
+        TODAY,
+        products=[{"name": "소금빵"}],
+    )
     assert params == {"base_option": "two_weeks", "exclude_items": ["소금빵"]}
+
+
+async def test_shared_alias_requires_the_full_catalog_name(classifier):
+    name = "종이 냅킨 200매"
+    products = [{"name": name}, {"name": name.replace(" 200", "200")}]
+    result = await classify(classifier, "종이냅킨200매 빼고 주문", products=products)
+    assert result.params["exclude_items"] == []
+    assert result.ignored_params == [
+        {
+            "name": "product_name",
+            "value": "종이냅킨200매",
+            "reason": "‘종이냅킨200매’에 해당하는 상품이 여러 개입니다",
+        }
+    ]
+    exact = await classify(classifier, f"{name} 빼고 주문", products=products)
+    assert exact.params["exclude_items"] == [name]
+
+
+async def test_repeated_exclusion_leaves_included_products_in_the_order(classifier):
+    products = [{"name": n} for n in ["소금빵", "브라우니", "모닝빵"]]
+    result = await classify(
+        classifier, "모닝빵 넣고 브라우니 빼고 소금빵 빼고 주문해줘", products=products
+    )
+    assert result.params["exclude_items"] == ["브라우니", "소금빵"]
+    assert not result.ignored_params
+
+
+async def test_unknown_catalog_member_is_not_passed_to_the_agent(classifier):
+    products = [{"name": "소금빵"}]
+    for query in ["모닝빵 재고", "재고 모닝빵 알려줘", "모닝빵만 2개 줄여줘", "모닝빵 순위"]:
+        result = await classify(classifier, query, products=products)
+        assert "product_name" not in result.params
+        assert [(item["name"], item["value"]) for item in result.ignored_params] == [
+            ("product_name", "모닝빵")
+        ]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "재고 충분해",
+        "재고 부족한 품목만 발주 추천해줘",
+        "매출 높은 순위",
+        "판매량 많은 품목 재고 충분해?",
+        "요즘 인기 메뉴 순위",
+        "비 오는 날 매출 어때?",
+    ],
+)
+async def test_ordinary_words_are_not_reported_as_missing_products(classifier, query):
+    result = await classify(
+        classifier, query, products=[{"name": "소금빵", "category": "베이커리"}]
+    )
+    assert not [item for item in result.ignored_params if item["name"] == "product_name"]
+
+
+async def test_a_category_is_named_as_an_unsupported_filter_not_a_missing_product(classifier):
+    products = [{"name": "소금빵", "category": "베이커리"}]
+    result = await classify(classifier, "베이커리 재고", products=products)
+    assert (result.intent, result.params) == ("PRODUCTION", {})
+    assert result.ignored_params == [
+        {
+            "name": "category",
+            "value": "베이커리",
+            "reason": "‘베이커리’ 분류로 좁히는 조건은 지원하지 않습니다",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("query", "sub_intent"),
+    [
+        ("재고 부족한 품목만 발주 추천해줘", "ORDER_NEEDED_ITEMS"),
+        ("품절 임박 품목 발주해줘", "ORDER_NEEDED_ITEMS"),
+        ("부족한 품목 주문해줘", "ORDER_NEEDED_ITEMS"),
+        ("발주 필요한 품목만 알려줘", "ORDER_NEEDED_ITEMS"),
+    ],
+)
+async def test_ordering_what_runs_low_is_a_needed_items_proposal(classifier, query, sub_intent):
+    result = await classify(classifier, query)
+    assert (result.intent, result.sub_intent, result.source) == ("ORDER", sub_intent, "RULE")
+    assert result.trace.response_reason is None
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "매출 좋은 품목 위주로 발주 추천해줘",
+        "지금 곧 품절될 것 중에 어제 많이 팔린 거 추가 발주안 만들어줘",
+        "어제 잘 팔린 품목 빼고 주말 대비 발주 추천해줘",
+        "재고랑 매출 같이 보여줘",
+    ],
+)
+async def test_requests_across_sales_and_orders_or_stock_ask_for_one_thing(classifier, query):
+    result = await classify(classifier, query)
+    assert (result.intent, result.source) == ("FAQ", "RULE")
+    assert result.trace.response_reason == "compound_request"
+
+
+@pytest.mark.parametrize(
+    ("query", "intent"),
+    [("어제 얼마 팔았어", "DAILY_SUMMARY"), ("오늘 장사 어땠어", "DAILY_SUMMARY")],
+)
+async def test_everyday_sales_verbs_reach_the_sales_agent(classifier, query, intent):
+    result = await classify(classifier, query)
+    assert (result.intent, result.source) == (intent, "RULE")
+
+
+async def test_store_comparison_is_not_a_channel_filter(classifier):
+    result = await classify(classifier, "전체 매장 매출 비교")
+    assert (result.intent, result.params) == ("SALES_COMPARISON", {"metric": "sales"})
+    assert result.ignored_params == [
+        {"name": "condition", "value": "전 점포", "reason": "전 점포 조건은 지원하지 않습니다"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "비 오는 날 매출 어때?",
+        "눈 오는 날 재고 확인",
+        "오후에 상품 몇 개 남았어?",
+        "전월 대비 채널별 매출",
+        "이번 달 배달 객단가 순위",
+        "지난주 매장 주문 건수 순위",
+        "어제 오전 매출 비교",
+        "재고 부족한 품목 알려줘",
+        "상품별 재고는 어때?",
+        "주말 재고는 어때?",
+        "금요일 재고 알려줘",
+    ],
+)
+async def test_modifiers_are_not_reported_as_missing_products(classifier, query):
+    result = await classify(classifier, query, products=[{"name": "소금빵"}])
+    assert not any(item["name"] == "product_name" for item in result.ignored_params)
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        ("브라우니", "‘브라우니’는 상품 목록에 없습니다"),
+        ("소금빵", "‘소금빵’은 상품 목록에 없습니다"),
+        ("AB12", "상품 목록에서 ‘AB12’ 항목을 찾을 수 없습니다"),
+        ("ABC", "상품 목록에서 ‘ABC’ 항목을 찾을 수 없습니다"),
+    ],
+)
+async def test_unknown_product_notices_use_the_spoken_particle_when_known(classifier, name, reason):
+    for query in [f"{name} 재고", f"{name} 몇 개?", f"{name} 빼고 주문", f"{name} 2개 줄여줘"]:
+        result = await classify(classifier, query, products=[])
+        assert result.ignored_params == [{"name": "product_name", "value": name, "reason": reason}]
+
+
+async def test_a_model_proposed_weather_phrase_cannot_become_a_missing_product():
+    llm = MockLLMGateway(
+        {"intent_classification": '{"intent": "TREND", "params": {"product_name": "비 오는 날"}}'}
+    )
+    result = await IntentClassifier(llm).classify(
+        "비 오는 날 분위기 어때?", products=[{"name": "소금빵"}]
+    )
+    assert (result.intent, result.source, result.params) == ("TREND", "LLM", {})
+    assert result.ignored_params == [
+        {"name": "condition", "value": "날씨", "reason": "날씨 조건은 지원하지 않습니다"}
+    ]
+    # The name the model made up stays out of routing but is not hidden.
+    assert result.trace.llm["ungrounded_params"] == {"product_name": "비 오는 날"}
+
+
+async def test_model_params_are_used_when_the_store_catalog_backs_them():
+    catalog = [{"name": "버터 크루아상"}, {"name": "소금빵"}, {"name": "드립 커피"}]
+    llm = MockLLMGateway(
+        {
+            "intent_classification": (
+                '{"intent": "RANKING", "params": '
+                '{"relative_period": "last_week", "product_name": "크루아상"}}'
+            )
+        }
+    )
+    result = await IntentClassifier(llm).classify("저번에 제일 반응 좋던 빵", products=catalog)
+    # The period is one of the guard's six values; the product resolves to its catalog name.
+    assert (result.intent, result.source) == ("RANKING", "LLM")
+    assert result.params == {"relative_period": "last_week", "product_name": "버터 크루아상"}
+    assert "ungrounded_params" not in result.trace.llm
+
+
+async def test_what_the_query_states_wins_over_what_the_model_inferred():
+    llm = MockLLMGateway(
+        {
+            "intent_classification": (
+                '{"intent": "SALES_COMPARISON", "params": '
+                '{"relative_period": "last_month", "channel": "takeout"}}'
+            )
+        }
+    )
+    result = await IntentClassifier(llm).classify("어제 배달 쪽 반응", products=[])
+    assert result.source == "LLM"
+    assert result.params["relative_period"] == "yesterday"
+    assert result.params["channel"] == "delivery"
+
+
+async def test_model_exclusions_keep_only_products_the_store_sells():
+    catalog = [{"name": "버터 크루아상"}, {"name": "소금빵"}]
+    llm = MockLLMGateway(
+        {
+            "intent_classification": (
+                '{"intent": "order_exclude_item", "params": '
+                '{"exclude_items": ["소금빵", "카스테라"]}}'
+            )
+        }
+    )
+    result = await IntentClassifier(llm).classify("짭짤한 그 빵은 넣지 말자", products=catalog)
+    assert (result.intent, result.source) == ("order_exclude_item", "LLM")
+    assert result.params["exclude_items"] == ["소금빵"]
+    assert result.trace.llm["ungrounded_params"] == {"exclude_items": ["카스테라"]}

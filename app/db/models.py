@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime
 from enum import StrEnum
 
 from sqlalchemy import (
+    JSON,
     Boolean,
     CheckConstraint,
     Date,
@@ -161,6 +162,16 @@ class Order(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     risk_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Optimistic-concurrency counter. Every write that changes the order bumps it,
+    # and each write is conditional on the version it read.
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    # The version whose quantities the stored risk result was computed for.
+    risk_checked_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Where ``baseline_quantity`` came from: "recommendation" (the quantities of a
+    # recommended option) or "manual" (typed in, so there is no demand estimate).
+    baseline_source: Mapped[str] = mapped_column(
+        String(16), default="recommendation", server_default="recommendation"
+    )
 
     items: Mapped[list[OrderItem]] = relationship(
         back_populates="order",
@@ -219,4 +230,8 @@ class ChatMessage(Base):
     content: Mapped[str] = mapped_column(Text)
     intent: Mapped[str | None] = mapped_column(String(40), nullable=True)
     source: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    # What the turn resolved to, kept so a later turn can continue from it.
+    sub_intent: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    params_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    trace_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

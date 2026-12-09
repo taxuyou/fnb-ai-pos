@@ -142,7 +142,11 @@ async def channel_breakdown(
 
 
 async def daily_series(
-    session: AsyncSession, store_id: str, start: date, end: date
+    session: AsyncSession,
+    store_id: str,
+    start: date,
+    end: date,
+    channel: str | None = None,
 ) -> list[tuple[date, Totals]]:
     statement = (
         select(
@@ -157,6 +161,8 @@ async def daily_series(
         .group_by(DailyChannelSales.biz_date)
         .order_by(DailyChannelSales.biz_date)
     )
+    if channel:
+        statement = statement.where(DailyChannelSales.channel == channel)
     return [
         (biz_date, Totals(int(count or 0), int(amount or 0)))
         for biz_date, count, amount in (await session.execute(statement)).all()
@@ -164,25 +170,33 @@ async def daily_series(
 
 
 async def top_products(
-    session: AsyncSession, store_id: str, start: date, end: date, limit: int = 5
+    session: AsyncSession,
+    store_id: str,
+    start: date,
+    end: date,
+    limit: int = 5,
+    *,
+    order_by: str = "quantity",
 ) -> list[tuple[str, int, int]]:
-    """``(product name, units sold, sales amount)`` ordered by units sold."""
+    """``(product name, units sold, sales amount)`` ordered by units sold or sales amount."""
 
     sold = func.sum(DailyProductSales.sold_qty)
+    amount = func.sum(DailyProductSales.sales_amount)
+    rank_expr = amount if order_by == "sales" else sold
     statement = (
-        select(Product.name, sold, func.sum(DailyProductSales.sales_amount))
+        select(Product.name, sold, amount)
         .join(Product, Product.id == DailyProductSales.product_id)
         .where(
             DailyProductSales.store_id == store_id,
             DailyProductSales.biz_date.between(start, end),
         )
         .group_by(Product.id, Product.name)
-        .order_by(sold.desc(), Product.id)
+        .order_by(rank_expr.desc(), Product.id)
         .limit(limit)
     )
     return [
-        (name, int(qty or 0), int(amount or 0))
-        for name, qty, amount in (await session.execute(statement)).all()
+        (name, int(qty or 0), int(sales_amt or 0))
+        for name, qty, sales_amt in (await session.execute(statement)).all()
     ]
 
 
@@ -223,7 +237,7 @@ async def holiday_period(session: AsyncSession, name: str, before: date) -> Sale
         select(SalesEvent)
         .where(
             SalesEvent.kind == "holiday",
-            SalesEvent.name.contains(name),
+            SalesEvent.name.contains(name, autoescape=True),
             SalesEvent.end_date < before,
         )
         .order_by(SalesEvent.start_date.desc())

@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     openai_base_url: str = Field(default="https://api.openai.com/v1", alias="OPENAI_BASE_URL")
     openai_model: str = Field(default="gpt-4o-mini", alias="OPENAI_MODEL")
     llm_timeout_seconds: float = Field(default=15.0, alias="LLM_TIMEOUT_SECONDS")
+    llm_allow_empty_api_key: bool = Field(default=False, alias="LLM_ALLOW_EMPTY_API_KEY")
+    llm_response_format: str = Field(default="json_object", alias="LLM_RESPONSE_FORMAT")
+    llm_max_tokens: int = Field(default=384, ge=1, alias="LLM_MAX_TOKENS")
 
     # Window in which a repeated confirmation of the same order plan is a duplicate.
     confirm_dedup_ttl_seconds: float = Field(default=30.0, alias="CONFIRM_DEDUP_TTL_SECONDS")

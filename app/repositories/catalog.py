@@ -10,7 +10,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models import (
     Alert,
     AlertStatus,
-    ChatMessage,
     InventorySnapshot,
     Order,
     OrderStatus,
@@ -93,6 +92,14 @@ async def open_alert_counts(session: AsyncSession) -> dict[str, int]:
 # ── orders (read side for the head-office summary) ───────────────────────
 
 
+async def get_order_for_store(session: AsyncSession, order_id: str, store_id: str) -> Order | None:
+    """Read one order only when it belongs to ``store_id``."""
+
+    return await session.scalar(
+        select(Order).where(Order.id == order_id, Order.store_id == store_id)
+    )
+
+
 async def order_status_counts(session: AsyncSession) -> dict[str, dict[str, int]]:
     """``{store_id: {status: count}}`` over all orders."""
 
@@ -112,42 +119,3 @@ async def latest_confirmed_at(session: AsyncSession) -> dict[str, datetime]:
         .group_by(Order.store_id)
     )
     return {store_id: at for store_id, at in (await session.execute(statement)).all() if at}
-
-
-# ── chat turns ───────────────────────────────────────────────────────────
-
-
-async def recent_messages(session: AsyncSession, session_id: str, limit: int = 6) -> list[dict]:
-    statement = (
-        select(ChatMessage)
-        .where(ChatMessage.session_id == session_id)
-        .order_by(ChatMessage.id.desc())
-        .limit(limit)
-    )
-    rows = list((await session.scalars(statement)).all())
-    return [
-        {"role": row.role, "content": row.content, "intent": row.intent, "source": row.source}
-        for row in reversed(rows)
-    ]
-
-
-def add_message(
-    session: AsyncSession,
-    *,
-    session_id: str,
-    store_id: str,
-    role: str,
-    content: str,
-    intent: str | None = None,
-    source: str | None = None,
-) -> None:
-    session.add(
-        ChatMessage(
-            session_id=session_id,
-            store_id=store_id,
-            role=role,
-            content=content,
-            intent=intent,
-            source=source,
-        )
-    )
