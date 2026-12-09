@@ -4,9 +4,12 @@
 //   - frames in FRAMES_DIR (assembled into docs/media/pos-demo.gif by make_demo_gif.py)
 //   - docs/media/pos-guardrail-trace.png (deviceScaleFactor 2)
 //   - docs/media/pos-hq.png              (deviceScaleFactor 2)
+//   - docs/media/pos-tool-agent.png      (deviceScaleFactor 2)
+//   - docs/media/pos-draft-diff.png      (deviceScaleFactor 2)
 //
-// Nothing is mocked on the client and no page internals are invoked via evaluate:
-// every action uses real Playwright typing and clicks against the live API.
+// Nothing is mocked on the client and no application function is called from this
+// script: every action is real Playwright typing and clicks against the live API.
+// The two chat captures also scroll the chat panel so the question is at the top.
 
 const fs = require("fs");
 const path = require("path");
@@ -184,6 +187,34 @@ async function captureHq(browser) {
   await context.close();
 }
 
+async function captureChatProposal(browser, diff) {
+  const page = await browser.newPage({
+    viewport: { width: 1480, height: 1180 }, deviceScaleFactor: 2, ...REGION,
+  });
+  page.on("pageerror", (error) => { throw error; });
+  await page.goto(`${BASE_URL}/demo/?view=orders`);
+  await page.waitForSelector('body[data-ready="true"]');
+  let bubble;
+  if (diff) {
+    await typeAndSend(page, "주말 대비 추천해줘");
+    await page.locator('[data-action="create_draft"]').click();
+    await page.waitForSelector("#check-risk");
+    await typeAndSend(page, "소금빵과 크루아상 빼고 브라우니만 10개 줄여줘");
+    bubble = page.locator(".msg-wrap.assistant").filter({ has: page.locator("[data-diff-card]") });
+    await bubble.locator('[data-action="apply_draft_patch"]').waitFor();
+  } else {
+    await typeAndSend(page, "지금 곧 품절될 것 중에 어제 많이 팔린 거 추가 발주안 만들어줘");
+    bubble = page.locator(".msg-wrap.assistant").last();
+    await bubble.locator(".trace-toggle").click();
+    await bubble.locator("[data-tool-timeline] li").nth(2).waitFor();
+  }
+  await page.locator(".msg-wrap.user").last().evaluate((element) => element.scrollIntoView({ block: "start" }));
+  const filename = diff ? "pos-draft-diff.png" : "pos-tool-agent.png";
+  await page.screenshot({ path: path.join(OUT_DIR, filename) });
+  console.log(`captured ${filename}`);
+  await page.close();
+}
+
 (async () => {
   fs.mkdirSync(OUT_DIR, { recursive: true });
   fs.rmSync(FRAMES_DIR, { recursive: true, force: true });
@@ -193,6 +224,8 @@ async function captureHq(browser) {
   await captureMainFlowFrames(browser);
   await captureGuardrailTrace(browser);
   await captureHq(browser);
+  await captureChatProposal(browser, false);
+  await captureChatProposal(browser, true);
   await browser.close();
 })().catch((error) => {
   console.error(error);

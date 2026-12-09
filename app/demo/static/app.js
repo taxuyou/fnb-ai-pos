@@ -3,11 +3,21 @@
 /*
  * F&B AI POS — 매장 운영 콘솔 (vanilla HTML/CSS/JS, no build step).
  *
- * 화면에 표시되는 모든 수치·목록·판정은 실제 API 응답에서 읽는다.
- * 가이드 실행 4개도 동일한 UI 함수로 실제 API를 순서대로 호출한다.
+ * Guided runs use the same API results and order controls as the interactive console.
  */
 
 const STAGES = ["SESSION", "RULE", "CONTEXT", "LLM", "FALLBACK"];
+const MODE_LABELS = {
+  fast_path: "빠른 경로",
+  tool_agent: "도구 에이전트",
+  legacy_classifier: "LLM 분류",
+  fallback: "폴백",
+};
+const WEEKEND_REQUEST = "주말 대비 추천해줘";
+const PATCH_REQUEST = "소금빵과 크루아상 빼고 브라우니만 10개 줄여줘";
+const COMPOUND_REQUEST = "지금 곧 품절될 것 중에 어제 많이 팔린 거 추가 발주안 만들어줘";
+const HQ_REQUEST = "전체 점포 매출 비교해줘";
+const OWNER_NOTE = "발주는 점포 화면에서 진행합니다";
 const ORDER_STATES = ["DRAFT", "RISK_CHECKED", "CONFIRMED"];
 const STATUS_KR = { DRAFT: "초안", RISK_CHECKED: "위험점검", CONFIRMED: "확정" };
 const VIEW_META = {
@@ -34,14 +44,20 @@ const SUGGESTIONS = {
     "지난주 화요일처럼 주문해줘",
     "재고 부족한 품목 알려줘",
     "수량 좀 줄여줘",
+    WEEKEND_REQUEST,
+    PATCH_REQUEST,
   ],
   sales: [
     "전월 대비 배달 주문 건수 비교해줘",
     "주문 건수 추이 알려줘",
     "매출 순위 알려줘",
     "오늘 매출 어때?",
+    "전주 대비 폐기량 알려줘",
+    "제일 안 팔리는 메뉴 알려줘",
+    "잘 나가는 빵 뭐야?",
   ],
   hq: [
+    HQ_REQUEST,
     "전월 대비 배달 주문 건수 비교해줘",
     "추천 주문 보여줘",
     "재고 부족한 품목 알려줘",
@@ -82,7 +98,7 @@ const state = {
   pipeline: null,
   health: { llm_mode: "mock", database: "sqlite", demo_tools: true },
   ttlSeconds: 30,
-  sessionId: null,
+  sessions: {},
   calls: [],
   callSeq: 0,
   selectedCallId: null,
@@ -326,16 +342,17 @@ function renderTopbar() {
   const isHq = state.view === "hq";
   $("who").replaceChildren(
     h("span", {}, isHq ? "본사 관리자" : "점주"),
-    h("span", { class: `role-pill ${isHq ? "hq" : ""}`.trim() }, isHq ? "hq_admin" : "store_owner"),
+    h("span", { class: `role-pill ${isHq ? "hq" : ""}`.trim() }, meta.role),
   );
 }
 
 function renderChatContext() {
   const meta = VIEW_META[state.view] || VIEW_META.orders;
   const draftId = activeDraftId();
-  $("chat-context").textContent = meta.page
-    ? `context.current_page = "${meta.page}"`
-    : "context.current_page = (없음)";
+  $("chat-context").replaceChildren(
+    h("span", {}, `역할 ${meta.role}`),
+    h("span", {}, `context.current_page = ${meta.page ? JSON.stringify(meta.page) : "(없음)"}`),
+  );
   const pill = $("chat-draft");
   pill.hidden = !draftId;
   pill.textContent = draftId ? `draft=${shortId(draftId)}` : "";
@@ -371,6 +388,9 @@ async function showView(name, { refresh = true } = {}) {
   }
   renderTopbar();
   renderChatContext();
+  for (const control of $("messages").querySelectorAll("[data-write-role]")) {
+    updateWriteControl(control);
+  }
   // The orders view is never shown on data that was not loaded for this store.
   if (refresh || (name === "orders" && state.workspace !== "ready")) {
     if (name === "orders") await loadStoreWorkspace();
@@ -484,10 +504,11 @@ function adoptDraft(order) {
 
 async function createDraft({ optionId, referenceDate, quantities } = {}) {
   const body = { store_id: state.storeId };
-  if (optionId) body.option_id = optionId;
-  else if (referenceDate) body.reference_date = referenceDate;
+  if (referenceDate) body.reference_date = referenceDate;
+  else if (optionId) body.option_id = optionId;
   if (quantities) body.quantities = quantities;
   const result = await api("POST", "/api/v1/orders/draft", { body });
+  if (state.storeId !== body.store_id) return result;
   if (!result.ok) {
     state.outcome = { kind: "ERROR", text: errorText(result) };
     showToast("ERROR", "초안 생성 실패", errorText(result));
@@ -500,7 +521,7 @@ async function createDraft({ optionId, referenceDate, quantities } = {}) {
   return result;
 }
 
-async function editQuantities(quantities) {
+async function editQuantities(quantities, expectedVersion) {
   if (!state.draft) {
     const preview = activePreviewOption();
     if (!preview) return null;
@@ -509,7 +530,9 @@ async function editQuantities(quantities) {
     return createDraft({ optionId: preview.option_id, quantities: merged });
   }
   const id = state.draft.draft_order_id;
-  const result = await api("PATCH", `/api/v1/orders/draft/${id}`, { body: { quantities } });
+  const body = { quantities, expected_version: expectedVersion };
+  const result = await api("PATCH", `/api/v1/orders/draft/${id}`, { body });
+  if (id !== activeDraftId() || isVersionConflict(result)) return result;
   if (!result.ok) {
     state.outcome = { kind: "ERROR", text: errorText(result) };
     showToast("ERROR", "수량 수정 실패", errorText(result));
@@ -518,7 +541,7 @@ async function editQuantities(quantities) {
   }
   state.outcome = null;
   adoptDraft(result.data);
-  refreshRecentOrders();
+  await refreshRecentOrders();
   return result;
 }
 
@@ -852,6 +875,11 @@ function renderOrderTable() {
   );
 }
 
+function riskBadge(level, prefix = "") {
+  const kind = { HIGH: "danger", MEDIUM: "warn", LOW: "teal" }[level] || "muted";
+  return badge(prefix + level, kind);
+}
+
 function renderOrderFooter() {
   const foot = $("order-foot");
   foot.replaceChildren();
@@ -861,13 +889,11 @@ function renderOrderFooter() {
   const totalAmt = draft ? draft.total_amount : preview ? preview.total_amount : 0;
 
   if (draft && draft.risk) {
-    const levelKind =
-      draft.risk.level === "HIGH" ? "danger" : draft.risk.level === "MEDIUM" ? "warn" : "teal";
     foot.append(
       h(
         "div",
         { class: `order-banner ${draft.risk.level}` },
-        badge(`위험 ${draft.risk.level}`, levelKind),
+        riskBadge(draft.risk.level, "위험 "),
         h("span", {}, draft.risk.summary),
         h("span", { class: "guard-inline", id: "guard-inline", hidden: true }),
       ),
@@ -1503,6 +1529,30 @@ function renderTraceView() {
   renderCallsList();
 }
 
+function stagesWithTool(stages, after) {
+  return stages.flatMap((stage) => stage === after ? [stage, "TOOL"] : [stage]);
+}
+
+function toolCatalog(tools, agent) {
+  const plannerText = agent.planner === "live"
+    ? "LLM_MODE=live: 모델이 function calling 으로 도구와 인자를 고릅니다. 가드·상한·답변 합성은 mock 과 같은 코드입니다."
+    : "LLM_MODE=mock: 모델을 부르지 않습니다. 고정 패턴 플래너가 아래 도구를 고르고, 도구는 실제 DB 를 조회합니다. 패턴에 없는 요청은 기존 경로가 답합니다.";
+  return h("section", { class: "tool-catalog" },
+    h("h3", {}, "에이전트 도구",
+      h("span", { class: "sub" }, `도구 ${tools.length}개 · 계획 최대 ${agent.max_steps}회 · 호출 최대 ${agent.max_tool_calls}회`)),
+    h("p", {}, plannerText),
+    h("p", { class: "sub" }, "주문을 만들거나 고치거나 확정하는 도구는 등록돼 있지 않습니다. 그 동작은 화면의 버튼이 보내는 별도 요청입니다."),
+    h("details", {}, h("summary", {}, "등록 도구 보기"),
+      h("ul", { class: "tool-grid" }, ...tools.map((tool) =>
+        h("li", { class: "pipe-box", "data-tool-name": tool.name },
+          h("strong", { class: "mono" }, tool.name),
+          h("p", {}, tool.description),
+          h("div", { class: "pipe-tags" },
+            badge(tool.kind === "propose" ? "제안" : "조회", tool.kind === "propose" ? "accent" : "muted"),
+            badge(tool.roles.includes("store_owner") ? "점주·본사" : "본사 전용", "teal"),
+            tool.read_only ? badge("읽기 전용") : null))))));
+}
+
 function renderPipelineDef() {
   const box = $("pipeline-def");
   const p = state.pipeline;
@@ -1512,7 +1562,7 @@ function renderPipelineDef() {
   }
 
   const stageNodes = [];
-  (p.stages || STAGES).forEach((stage, i) => {
+  stagesWithTool(p.stages || STAGES, p.tool_stage_after).forEach((stage, i) => {
     if (i > 0) stageNodes.push(h("span", { class: "stage-arrow" }, "→"));
     stageNodes.push(h("span", { class: "stage-pill" }, stage));
   });
@@ -1536,6 +1586,7 @@ function renderPipelineDef() {
 
   box.replaceChildren(
     h("div", { class: "stage-flow" }, ...stageNodes),
+    ...(p.tool_agent && p.tools ? [toolCatalog(p.tools, p.tool_agent)] : []),
     h(
       "div",
       { class: "pipe-grid" },
@@ -1633,6 +1684,7 @@ function renderCallDetail() {
       h("h3", {}, `${call.time} · ${call.method} ${call.path} → HTTP ${call.status} (${call.ms}ms)`),
     ),
   ];
+  if (call.responseBody?.trace) sections.push(buildExecutionTrace(call.responseBody));
   if (call.requestBody !== null) {
     sections.push(
       h("div", {}, h("h3", {}, "요청 본문"), h("pre", {}, JSON.stringify(call.requestBody, null, 2))),
@@ -1648,7 +1700,7 @@ function renderCallDetail() {
 // ── Right Docked AI Assistant ────────────────────────────────────────────
 
 function clearChat() {
-  state.sessionId = null;
+  state.sessions = {};
   $("messages").replaceChildren(
     h(
       "div",
@@ -1662,37 +1714,71 @@ function formatTraceSummary(data) {
   const trace = data.trace || {};
   const llm = trace.llm;
   const guard = llm && llm.guard;
-  const ms = trace.elapsed_ms !== undefined ? `${trace.elapsed_ms}ms` : "";
+  const ms = trace.elapsed_ms !== undefined ? ` · ${trace.elapsed_ms}ms` : "";
+  const mode = data.execution_mode || trace.mode;
+  const prefix = mode ? `${MODE_LABELS[mode] || mode} · ` : "";
   if (guard && guard.verdict === "BLOCK") {
     return {
       blocked: true,
-      label: `GUARDRAIL BLOCK · ${guard.reason || "blocked"} → ${data.source}${ms ? ` · ${ms}` : ""}`,
+      label: `${prefix}GUARDRAIL BLOCK · ${guard.reason || "blocked"} → ${data.source}${ms}`,
     };
   }
   const target = data.sub_intent || data.intent;
   return {
     blocked: false,
-    label: `${data.source} · ${target}${ms ? ` · ${ms}` : ""}`,
+    label: `${prefix}${data.source} · ${target}${ms}`,
   };
+}
+
+function buildToolTimeline(trace) {
+  const agent = trace.tool_agent;
+  if (!agent) return null;
+  if (!agent.handled) {
+    return h("p", { class: "sub" }, `도구 에이전트가 맡지 않아 기존 경로가 답했습니다(${agent.stop_reason})`);
+  }
+  const calls = trace.tool_calls || [];
+  if (!calls.length) return null;
+  const rows = calls.map((entry) => {
+    const args = JSON.stringify(entry.arguments);
+    const blocked = entry.status === "BLOCK";
+    return h("li", {},
+      h("div", { class: "tool-call-head" },
+        h("span", { class: "sub" }, `#${entry.order} · 계획 ${entry.step}`),
+        h("strong", { class: "mono" }, entry.tool),
+        badge(entry.status, blocked ? "danger" : "ok"),
+        entry.repaired ? badge("재시도", "warn") : null),
+      h("code", { class: "tool-arguments", title: args }, args),
+      h("div", {}, blocked ? [entry.reason, entry.detail].filter(Boolean).join(" · ") : entry.summary,
+        h("span", { class: "sub" }, ` · ${entry.duration_ms}ms`)));
+  });
+  return h("section", { class: "tool-timeline", "data-tool-timeline": true },
+    h("h3", {}, `플래너 ${agent.planner} · 계획 ${agent.steps}/${agent.max_steps}회 · 도구 ${calls.length}/${agent.max_tool_calls}회 · ${agent.stop_reason}`),
+    h("p", { class: "sub" }, agent.planner === "mock" ? "고정 패턴 플래너(모델 호출 없음)" : "모델 function calling"),
+    h("ol", {}, ...rows));
+}
+
+function buildExecutionTrace(data) {
+  const trace = data.trace;
+  const mode = data.execution_mode || trace.mode;
+  const steps = trace.steps || [];
+  const stages = stagesWithTool(STAGES, steps.some((s) => s.stage === "TOOL") ? "RULE" : null);
+  const nlg = trace.nlg;
+  return h("div", { class: "execution-trace" },
+    mode ? h("span", { class: "badge accent", title: mode, "data-execution-mode": mode }, MODE_LABELS[mode] || mode) : null,
+    steps.length ? h("div", { class: "trace-steps" }, ...stages.map((stage) => {
+      const s = steps.find((entry) => entry.stage === stage);
+      return h("span", { class: `trace-step ${s?.outcome || ""}`, title: s?.detail || "실행하지 않은 단계" },
+        s ? `${stage} ${s.outcome}` : stage);
+    })) : null,
+    buildToolTimeline(trace),
+    nlg?.enabled ? h("p", { class: "sub" }, nlg.used ? "답변 요약 사용됨" :
+      `답변 요약 · 고정 문장으로 되돌림 (${[nlg.fallback_reason, ...(nlg.ungrounded_tokens || [])].filter(Boolean).join(" · ")})`) : null);
 }
 
 function buildTraceDrawer(data, call) {
   const trace = data.trace || {};
-  const steps = trace.steps || [];
   const llm = trace.llm;
-  const children = [];
-
-  if (steps.length) {
-    children.push(
-      h(
-        "div",
-        { class: "trace-steps" },
-        ...steps.map((s) =>
-          h("span", { class: `trace-step ${s.outcome}`, title: s.detail || "" }, `${s.stage} ${s.outcome}`),
-        ),
-      ),
-    );
-  }
+  const children = data.trace ? [buildExecutionTrace(data)] : [];
 
   // Which rules matched, which versions decided, and how long each stage took.
   const meta = [];
@@ -1764,24 +1850,126 @@ function buildTraceDrawer(data, call) {
   return h("div", { class: "trace-drawer", hidden: true }, ...children);
 }
 
-function makeActionButton(action) {
-  if (action.type === "create_draft") {
-    return h(
-      "button",
-      {
-        type: "button",
-        "data-action": "create_draft",
-        onclick: async () => {
-          if (state.view !== "orders") await showView("orders", { refresh: false });
-          await createDraft({
-            optionId: action.option_id,
-            referenceDate: action.reference_date,
-            quantities: action.quantities,
-          });
-        },
-      },
-      action.label,
+function isVersionConflict(result) {
+  return result?.status === 409 && result.data?.detail?.code === "version_conflict";
+}
+
+function updateWriteControl(control) {
+  const hq = control.dataset.writeRole === "hq_admin" || state.view === "hq";
+  control.querySelector(".owner-note").hidden = !hq;
+  control.querySelector("[data-action]").disabled = hq || control.dataset.status !== "ready";
+}
+
+async function createProposedDraft(action) {
+  if (state.view !== "orders") await showView("orders", { refresh: false });
+  return createDraft({
+    referenceDate: action.reference_date,
+    optionId: action.option_id,
+    quantities: action.quantities,
+  });
+}
+
+// The guide also submits one deliberately stale payload through this same PATCH path.
+async function submitDraftPatch(action, card) {
+  if (!action.draft_id || action.draft_id !== activeDraftId()) {
+    showToast("ERROR", "초안 변경 제안", "이 제안은 다른 초안에 대한 것입니다");
+    return null;
+  }
+  const result = await editQuantities(action.quantities, action.expected_version);
+  const note = card.querySelector(".apply-note");
+  if (result.ok) {
+    card.dataset.status = "applied";
+    note.textContent = `적용됨 · v${result.data.version}`;
+    if (action.draft_id === activeDraftId() && state.view !== "orders") {
+      await showView("orders", { refresh: false });
+    }
+  } else if (isVersionConflict(result)) {
+    if (card.dataset.status !== "applied") note.textContent = "기준 버전 만료";
+    card.dataset.status = "conflict";
+    if (action.draft_id !== activeDraftId()) return result;
+    const latest = await api("GET", `/api/v1/orders/draft/${action.draft_id}`);
+    if (action.draft_id !== activeDraftId()) return result;
+    let message = `초안이 그 사이 바뀌었습니다(현재 v${result.data.detail.current_version}).`;
+    if (latest.ok) {
+      state.outcome = null;
+      adoptDraft(latest.data);
+      await refreshRecentOrders();
+      if (state.view !== "orders") await showView("orders", { refresh: false });
+      message += " 최신 초안을 다시 불러왔습니다. 변경을 다시 요청해 주세요.";
+    } else {
+      message += ` 최신 초안 조회 실패: ${errorText(latest)}`;
+    }
+    const banner = card.querySelector(".order-banner");
+    banner.textContent = message;
+    banner.hidden = false;
+    showToast("ERROR", "초안 버전 충돌", message);
+  }
+  return result;
+}
+
+async function runWriteAction(action, control) {
+  const button = control.querySelector("[data-action]");
+  if (button.disabled) return null;
+  control.dataset.status = "pending";
+  updateWriteControl(control);
+  try {
+    return action.type === "apply_draft_patch"
+      ? await submitDraftPatch(action, control)
+      : await createProposedDraft(action);
+  } finally {
+    if (control.dataset.status === "pending") control.dataset.status = "ready";
+    updateWriteControl(control);
+  }
+}
+
+function buildWriteControl(action, role) {
+  const patch = action.type === "apply_draft_patch";
+  const control = h("div", { "data-write-role": role, "data-status": "ready", class: "write-control" });
+  if (patch) {
+    control.setAttribute("data-diff-card", "");
+    control.dataset.draftId = action.draft_id;
+    control.dataset.expectedVersion = action.expected_version;
+    const signedNumber = (n) => (n > 0 ? "+" : "") + num(n);
+    const rows = action.changes.map((item) =>
+      h("tr", {},
+        h("td", {}, item.name),
+        h("td", { class: "num" }, num(item.before)),
+        h("td", { class: "num" }, num(item.after), item.after === 0 ? " (제외)" : ""),
+        h("td", { class: `num ${item.delta > 0 ? "up" : "down"}` }, signedNumber(item.delta)),
+      ),
     );
+    const after = action.risk_after;
+    control.append(
+      h("div", {}, h("strong", {}, "초안 변경 제안"),
+        h("p", { class: "sub" }, `초안 ${shortId(action.draft_id)} · v${action.expected_version} 기준`)),
+      h("table", { class: "grid compact", "aria-label": "품목별 수량 변경" },
+        h("thead", {}, h("tr", {}, ...["품목", "이전", "변경", "증감"].map((label, i) =>
+          h("th", { scope: "col", class: i ? "num" : "" }, label)))),
+        h("tbody", {}, ...rows)),
+      h("div", { class: "diff-totals" },
+        h("p", {}, "수량 ", `${num(action.before_total_quantity)} → ${num(action.after_total_quantity)} (${signedNumber(action.quantity_delta)})`),
+        h("p", {}, "금액 ", `${won(action.before_total_amount)} → ${won(action.after_total_amount)} (${signedNumber(action.amount_delta)}원)`)),
+      h("div", { class: "diff-risk" },
+        h("div", { class: "row" }, "예상 위험", riskBadge(action.risk_before.level), "→", riskBadge(after.level)),
+        h("p", {}, after.summary),
+        h("ul", {}, ...(after.items || []).map((item) => h("li", {}, `${item.name}: ${item.message}`)))),
+      h("div", { class: "order-banner ERROR", role: "alert", hidden: true }),
+    );
+  }
+  control.append(h("div", { class: "write-actions" },
+    h("button", {
+      type: "button", "data-action": action.type, onclick: () => runWriteAction(action, control),
+    }, patch ? "이 변경 적용" : action.label),
+    patch ? h("span", { class: "apply-note", role: "status" }, "누르기 전에는 초안이 바뀌지 않습니다") : null,
+    h("span", { class: "owner-note" }, OWNER_NOTE),
+  ));
+  updateWriteControl(control);
+  return control;
+}
+
+function makeActionButton(action, role) {
+  if (action.type === "create_draft" || action.type === "apply_draft_patch") {
+    return buildWriteControl(action, role);
   }
   if (action.type === "open_order_options") {
     return h(
@@ -1883,12 +2071,13 @@ function appendChatMessage(kind, text, { contextTag = "", actions = [], data = n
 }
 
 async function sendChat(message, { pageOverride = undefined, replyOverride = undefined, expandTrace = false } = {}) {
-  const viewPage = (VIEW_META[state.view] && VIEW_META[state.view].page) || "";
+  const { page: viewPage, role } = VIEW_META[state.view];
+  const sessions = state.sessions;
   const page = pageOverride !== undefined ? pageOverride : viewPage;
   const replySelect = $("llm-reply");
   const replyKey = replyOverride !== undefined ? replyOverride : replySelect.value;
 
-  const ctxParts = [];
+  const ctxParts = [`역할 ${role}`];
   if (page) ctxParts.push(`page=${page}`);
   if (activeDraftId()) ctxParts.push(`draft=${shortId(activeDraftId())}`);
   if (replyKey) {
@@ -1897,7 +2086,7 @@ async function sendChat(message, { pageOverride = undefined, replyOverride = und
   }
   appendChatMessage("user", message, { contextTag: ctxParts.join(" · ") });
 
-  const body = { store_id: state.storeId, message, session_id: state.sessionId };
+  const body = { store_id: state.storeId, message, session_id: sessions[role] || null };
   // The console knows which draft is open: say so every time, null included, so the
   // server does not carry an earlier draft forward into this turn.
   const context = { active_draft_id: activeDraftId() };
@@ -1905,21 +2094,22 @@ async function sendChat(message, { pageOverride = undefined, replyOverride = und
   body.context = context;
   if (replyKey) body.debug = { mock_llm_reply: LLM_REPLIES[replyKey] };
 
-  const result = await api("POST", "/api/v1/chat", { body });
+  const result = await api("POST", "/api/v1/chat", { body, role });
+  if (sessions !== state.sessions) return result;
   if (!result.ok) {
     appendChatMessage("error", errorText(result));
     return result;
   }
   const data = result.data;
-  state.sessionId = data.session_id;
-  const actions = (data.actions || []).map(makeActionButton).filter(Boolean);
-  appendChatMessage("assistant", data.answer, {
+  sessions[role] = data.session_id;
+  const actions = (data.actions || []).map((action) => makeActionButton(action, role)).filter(Boolean);
+  const { wrap } = appendChatMessage("assistant", data.answer, {
     actions,
     data,
     call: result.call,
     expandTrace,
   });
-  return result;
+  return { ...result, wrap };
 }
 
 // ── Guided Scenarios (automation contract preserved) ─────────────────────
@@ -1928,7 +2118,8 @@ async function step(run, index, text, action) {
   document.body.dataset.step = String(index);
   const bar = $("narration");
   bar.hidden = false;
-  bar.replaceChildren(h("b", {}, `${run.title} · ${index}/${run.total}`), ` — ${text}`);
+  bar.replaceChildren(...(run.plannerNote ? [h("span", { class: "planner-note" }, run.plannerNote)] : []),
+    h("b", {}, `${run.title} · ${index}/${run.total}`), ` — ${text}`);
   const result = await action();
   document.body.dataset.settled = String(index);
   await sleep(STEP_DELAY);
@@ -1954,6 +2145,26 @@ async function draftCheckConfirm(quantities, { fault = false, referenceDate = un
   await createDraft({ referenceDate, quantities });
   await checkRisk();
   return confirmDraft({ fault });
+}
+
+function requireGuideResult(result) {
+  if (!result?.ok) throw new Error(result ? errorText(result) : "열린 초안이나 실행할 버튼을 확인해 주세요.");
+  return result;
+}
+
+async function proposedAction(message, type) {
+  const result = requireGuideResult(await say(message));
+  const action = result.data.actions?.find((item) => item.type === type);
+  const control = result.wrap?.querySelector(`[data-action="${type}"]`)?.closest("[data-write-role]");
+  if (!action || !control) {
+    const label = type === "create_draft" ? "초안 생성" : "초안 변경";
+    throw new Error(`이번 응답에 ${label} 제안이 없어 여기서 중단했습니다. ${result.data.answer}`);
+  }
+  return { action, control };
+}
+
+async function useProposal(proposal) {
+  return requireGuideResult(await runWriteAction(proposal.action, proposal.control));
 }
 
 const SCENARIOS = {
@@ -2082,14 +2293,71 @@ const SCENARIOS = {
       );
     },
   },
+  tools: {
+    title: "⑤ 복합 질의 · 도구 호출",
+    total: 7,
+    async run(run) {
+      const ask = async (message, page) =>
+        requireGuideResult(await say(message, { page, expandTrace: true }));
+      await step(run, 1, "품절 예상과 어제 판매 순위를 조회한 뒤 두 결과로 추가 발주안을 제안합니다.", () =>
+        ask(COMPOUND_REQUEST, "orders"));
+      await step(run, 2, "매출 화면에서 전주 대비 폐기량을 조회합니다.", () =>
+        ask("전주 대비 폐기량 알려줘", "sales"));
+      await step(run, 3, "판매량이 적은 순서로 메뉴를 조회합니다.", () =>
+        ask("제일 안 팔리는 메뉴 알려줘", "sales"));
+      await step(run, 4, "베이커리 품목 중 판매 순위를 조회합니다.", () =>
+        ask("잘 나가는 빵 뭐야?", "sales"));
+      await step(run, 5, "점주에게는 자기 점포 기준 비교와 본사 권한 안내가 보입니다.", () =>
+        ask(HQ_REQUEST, "sales"));
+      await step(run, 6, "본사 역할로 같은 질문을 보내 본사 전용 도구 두 개를 확인합니다.", async () => {
+        await showView("hq");
+        return ask(HQ_REQUEST);
+      });
+      await step(run, 7, "고정 패턴에 없는 복합 발주 요청에는 기존 경로가 답합니다.", () =>
+        ask("어제 잘 팔린 품목 빼고 발주해줘", "orders"));
+    },
+  },
+
+  draftdiff: {
+    title: "⑥ 대화형 초안 수정 (diff)",
+    total: 8,
+    async run(run) {
+      await showView("orders");
+      const draft = await step(run, 1, "새 대화에서 주말 대비 발주안을 제안받습니다.", () =>
+        proposedAction(WEEKEND_REQUEST, "create_draft"));
+      await step(run, 2, "‘이 안으로 초안 만들기’를 눌러 발주 표에 초안을 엽니다.", () => useProposal(draft));
+      const patch = await step(run, 3, "초안 변경 제안만 도착해 표의 수량은 아직 그대로입니다.", () =>
+        proposedAction(PATCH_REQUEST, "apply_draft_patch"));
+      await step(run, 4, "‘이 변경 적용’을 누르면 기준 버전을 확인한 뒤 표와 합계, 최근 발주를 갱신합니다.", () =>
+        useProposal(patch));
+      await step(run, 5, "같은 변경을 이전 버전으로 다시 보내면 서버가 409로 거부하고 최신 초안을 불러옵니다.", async () => {
+        const replay = await submitDraftPatch(patch.action, patch.control);
+        if (!isVersionConflict(replay)) throw new Error("이전 버전의 충돌 응답을 확인하지 못했습니다.");
+        patch.control.scrollIntoView({ block: "nearest" });
+      });
+      await step(run, 6, "수정한 초안을 기준으로 위험한 품목을 조회합니다.", async () =>
+        requireGuideResult(await say("그럼 위험한 건 뭐야?")));
+      await step(run, 7, "품절 위험 품목을 안전 범위로 맞추는 변경 제안을 받고 적용합니다.", async () => {
+        const safe = await proposedAction("품절 위험 품목만 안전 범위로 맞춰줘", "apply_draft_patch");
+        await sleep(STEP_DELAY);
+        return useProposal(safe);
+      });
+      await step(run, 8, "수정된 수량으로 위험을 재계산하고 발주를 확정합니다.", async () => {
+        requireGuideResult(await checkRisk());
+        return requireGuideResult(await confirmDraft());
+      });
+    },
+  },
 };
 
 async function runScenario(id) {
   if (state.running || !SCENARIOS[id]) return;
   const scenario = SCENARIOS[id];
   const run = { title: scenario.title, total: scenario.total };
+  if (["tools", "draftdiff"].includes(id) && state.pipeline?.tool_agent?.planner === "live") {
+    run.plannerNote = "live 모드: 도구 선택은 모델이 합니다. 아래 설명은 mock 플래너 기준입니다.";
+  }
   state.running = true;
-  state.sessionId = null;
   state.draft = null;
   state.outcome = null;
   clearToasts();
@@ -2116,7 +2384,11 @@ async function runScenario(id) {
   } catch (error) {
     const bar = $("narration");
     bar.hidden = false;
-    bar.replaceChildren(h("b", {}, `${scenario.title} · 중단`), ` — ${error}`);
+    if (id === "tools" || id === "draftdiff") {
+      bar.replaceChildren(h("b", {}, `${scenario.title} · ${document.body.dataset.step}단계 중단`), ` — ${error.message || error}`);
+    } else {
+      bar.replaceChildren(h("b", {}, `${scenario.title} · 중단`), ` — ${error}`);
+    }
   } finally {
     state.running = false;
     $("llm-reply").value = "";
