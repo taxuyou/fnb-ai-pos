@@ -22,7 +22,7 @@ capture() {
     fi
 }
 
-capture walkthrough python scripts/demo_walkthrough.py --base-url "$base_url" --scenario 3
+capture walkthrough python3 scripts/demo_walkthrough.py --base-url "$base_url" --scenario 3
 # The suite recreates its test schema. Use its default isolated SQLite fixture.
 unset TEST_DATABASE_URL
 capture tests pytest -q
