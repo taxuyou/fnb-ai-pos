@@ -24,6 +24,7 @@ from app.db.models import Order, OrderStatus, Store
 from app.workflows.order_approval import (
     MAX_ITEM_QUANTITY,
     ConfirmOutcome,
+    ExpectedVersionConflict,
     OrderApprovalService,
     RiskAssessment,
     WorkflowError,
@@ -84,6 +85,7 @@ class DraftCreateRequest(BaseModel):
 
 
 class QuantitiesRequest(BaseModel):
+    expected_version: int | None = Field(default=None, ge=1)
     quantities: Quantities = Field(min_length=1, max_length=100)
 
 
@@ -96,9 +98,10 @@ class ConfirmRequest(BaseModel):
 
 
 def _workflow_http_error(error: WorkflowError) -> HTTPException:
-    return HTTPException(
-        status_code=error.status_code, detail={"code": error.code, "message": error.message}
-    )
+    detail: dict[str, Any] = {"code": error.code, "message": error.message}
+    if isinstance(error, ExpectedVersionConflict):
+        detail["current_version"] = error.current_version
+    return HTTPException(status_code=error.status_code, detail=detail)
 
 
 def order_view(
@@ -247,7 +250,10 @@ async def edit_draft(
 
     try:
         return order_view(
-            await approval.update_quantities(draft_order_id, body.quantities), approval
+            await approval.update_quantities(
+                draft_order_id, body.quantities, body.expected_version
+            ),
+            approval,
         )
     except WorkflowError as error:
         raise _workflow_http_error(error) from error

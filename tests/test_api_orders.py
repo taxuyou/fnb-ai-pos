@@ -438,3 +438,32 @@ async def test_a_reference_date_draft_rejects_what_it_cannot_resolve(client):
     outside = await create(reference_date="2025-03-04", quantities={"P010": 5})
     assert outside.status_code == 422
     assert outside.json()["detail"]["code"] in {"item_not_in_option", "not_orderable"}
+
+
+async def test_patch_checks_the_version_read_by_the_client(client):
+    draft = await new_draft(client, quantities={"P001": 5, "P002": 3})
+    path = f"/api/v1/orders/draft/{draft['draft_order_id']}"
+    body = {"quantities": {"P001": 7}, "expected_version": draft["version"]}
+    response = await client.patch(path, headers=OWNER, json=body)
+    assert response.status_code == 200
+    current = response.json()
+    assert current["version"] == draft["version"] + 1
+    assert {item["product_id"]: item["quantity"] for item in current["items"]} == {
+        "P001": 7,
+        "P002": 3,
+    }
+
+    stale = await client.patch(path, headers=OWNER, json={**body, "quantities": {"P002": 0}})
+    assert stale.status_code == 409
+    detail = stale.json()["detail"]
+    assert detail["code"] == "version_conflict"
+    assert detail["current_version"] == current["version"]
+    assert detail["message"]
+    stored = (await client.get(path, headers=OWNER)).json()
+    assert (stored["version"], stored["items"]) == (current["version"], current["items"])
+
+    invalid = await client.patch(path, headers=OWNER, json={**body, "expected_version": 0})
+    assert invalid.status_code == 422
+    legacy = await client.patch(path, headers=OWNER, json={"quantities": {"P002": 1}})
+    assert legacy.status_code == 200
+    assert legacy.json()["version"] == current["version"] + 1

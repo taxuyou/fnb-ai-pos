@@ -318,3 +318,19 @@ async def test_without_the_guard_the_order_status_still_blocks_a_second_confirm(
     with pytest.raises(InvalidTransition) as error:
         await approval.confirm(order.id, confirmed_by="u")
     assert error.value.code == "already_confirmed"
+
+
+async def test_stale_patch_preserves_a_current_risk_check(approval):
+    order = await risk_checked(approval)
+    with pytest.raises(InvalidTransition) as raised:
+        await approval.update_quantities(order.id, {"P001": 0}, expected_version=order.version - 1)
+    assert raised.value.code == "version_conflict"
+    assert raised.value.current_version == order.version
+    stored = await approval.get(order.id)
+    assert stored.status == "RISK_CHECKED"
+    assert stored.risk_checked_version == stored.version == order.version
+    assert {item.product_id: item.quantity for item in stored.items} == PLAN
+    edited = await approval.update_quantities(
+        order.id, {"P001": 0}, expected_version=stored.version
+    )
+    assert edited.version == stored.version + 1 and edited.risk_checked_version is None

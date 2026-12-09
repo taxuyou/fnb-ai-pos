@@ -21,6 +21,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Protocol
 from uuid import uuid4
 
 from sqlalchemy import Update, select, update
@@ -69,8 +70,17 @@ class RiskAssessment:
     items: list[RiskItem] = field(default_factory=list)
 
 
+class RiskLine(Protocol):
+    """Fields used by the same assessment for persisted and proposed quantities."""
+
+    product_id: str
+    product_name: str
+    quantity: int
+    baseline_quantity: int
+
+
 def assess_risk(
-    lines: Sequence[OrderItem], baseline_source: str = "recommendation"
+    lines: Sequence[RiskLine], baseline_source: str = "recommendation"
 ) -> RiskAssessment:
     """Compare quantities with the recommendation or the original manual input."""
 
@@ -152,6 +162,14 @@ class InvalidItems(WorkflowError):
 class InvalidTransition(WorkflowError):
     status_code = 409
     code = "invalid_transition"
+
+
+class ExpectedVersionConflict(InvalidTransition):
+    code = "version_conflict"
+
+    def __init__(self, current_version: int) -> None:
+        super().__init__("초안 버전이 변경되었습니다. 최신 초안을 확인해 주세요.")
+        self.current_version = current_version
 
 
 class OrderVersionConflict(InvalidTransition):
@@ -267,11 +285,15 @@ class OrderApprovalService:
             )
             return list((await session.scalars(statement)).all())
 
-    async def update_quantities(self, order_id: str, quantities: Mapping[str, int]) -> Order:
+    async def update_quantities(
+        self, order_id: str, quantities: Mapping[str, int], expected_version: int | None = None
+    ) -> Order:
         """Edit quantities. The draft goes back to DRAFT: the risk check is stale."""
 
         async with self._session_factory() as session:
             order = await self._require(session, order_id)
+            if expected_version is not None and order.version != expected_version:
+                raise ExpectedVersionConflict(order.version)
             self._ensure_transition(order, OrderStatus.DRAFT)
             self._apply_quantities(order, quantities)
             await self._save_review(
