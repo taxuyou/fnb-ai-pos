@@ -1,0 +1,49 @@
+# Keep the build context small and keep local secrets out of the image.
+# The Dockerfile copies only pyproject.toml, app/, alembic.ini and alembic/.
+# Unlike .gitignore, a pattern here matches from the context root, so
+# anything that can appear in a subdirectory is written with a leading **/.
+
+# Secrets and local settings
+.env
+.env.*
+
+# Version control
+.git
+.gitignore
+
+# Python caches and build output
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+htmlcov
+*.egg-info
+build
+dist
+
+# Virtual environments
+.venv
+venv
+
+# Local databases
+**/*.db
+**/*.db-journal
+**/*.sqlite3
+
+# Not needed at runtime
+tests
+docs
+scripts
+node_modules
+*.md
+Dockerfile
+docker-compose.yml
+.dockerignore
+
+# Editors and OS
+.vscode
+.idea
+**/*.swp
+**/.DS_Store

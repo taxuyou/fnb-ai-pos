@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>F&amp;B AI POS · 매장 운영 콘솔</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body data-view="orders" data-running="false" data-pending="0">
+    <div class="app">
+      <!-- 사이드바 -->
+      <aside class="sidebar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <div>
+            <strong>F&amp;B AI POS</strong>
+            <span>매장 운영 콘솔</span>
+          </div>
+        </div>
+
+        <label class="store-switch">
+          <span>점포</span>
+          <select id="store" aria-label="점포 선택"></select>
+        </label>
+
+        <nav class="nav" aria-label="화면">
+          <button type="button" data-view="orders" aria-current="page">재고·발주</button>
+          <button type="button" data-view="sales">매출 요약</button>
+          <button type="button" data-view="hq">본사 HQ</button>
+          <button type="button" data-view="trace">API 트레이스 <span class="count" id="trace-count">0</span></button>
+        </nav>
+
+        <section class="side-section" aria-labelledby="guide-title">
+          <h2 id="guide-title">가이드 실행</h2>
+          <p>같은 화면을 순서대로 대신 눌러 줍니다.</p>
+          <div class="guide-list">
+            <button type="button" data-scenario="ambiguity"><b>1</b>'주문' 모호성 분기</button>
+            <button type="button" data-scenario="approval"><b>2</b>발주 승인 흐름</button>
+            <button type="button" data-scenario="duplicate"><b>3</b>30초 중복 확정 방지</button>
+            <button type="button" data-scenario="guardrail"><b>4</b>LLM 가드레일 차단</button>
+          </div>
+        </section>
+
+        <section class="side-section" aria-labelledby="tools-title">
+          <h2 id="tools-title">시연 도구</h2>
+          <label class="tool">
+            <span>Mock LLM 응답</span>
+            <select id="llm-reply">
+              <option value="">정상</option>
+              <option value="broken">깨진 JSON</option>
+              <option value="intent">허용되지 않은 intent</option>
+              <option value="params">params 주입</option>
+              <option value="array">배열로 감싼 객체</option>
+            </select>
+          </label>
+          <label class="tool check">
+            <input type="checkbox" id="fault" />
+            <span>발주 저장 실패 재현</span>
+          </label>
+        </section>
+
+        <dl class="env" id="env" aria-label="실행 환경"></dl>
+      </aside>
+
+      <!-- 중앙 운영 화면 -->
+      <main class="main">
+        <header class="topbar">
+          <div>
+            <h1 id="view-title">재고·발주</h1>
+            <p id="view-sub"></p>
+          </div>
+          <div class="who" id="who"></div>
+        </header>
+        <p class="guide-bar" id="narration" aria-live="polite" hidden></p>
+
+        <div class="scroll">
+          <!-- 재고·발주 -->
+          <section class="view" id="view-orders">
+            <div class="kpis" id="order-kpis"></div>
+
+            <article class="card order-card">
+              <header class="card-head">
+                <div>
+                  <h2 id="order-title">발주안</h2>
+                  <p class="sub" id="order-sub"></p>
+                </div>
+                <ol class="progress" id="order-progress" aria-label="발주 진행 상태"></ol>
+              </header>
+              <div class="options" id="options" role="radiogroup" aria-label="추천안"></div>
+              <div class="table-wrap">
+                <table class="grid" id="order-table">
+                  <thead>
+                    <tr>
+                      <th>품목</th>
+                      <th class="num">현재고</th>
+                      <th class="num">안전재고</th>
+                      <th class="num col-cover">소진 예상</th>
+                      <th class="num">추천</th>
+                      <th class="num">발주 수량</th>
+                      <th class="num">추천 대비</th>
+                      <th>위험</th>
+                    </tr>
+                  </thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+              <footer class="order-foot" id="order-foot"></footer>
+            </article>
+
+            <div class="two">
+              <article class="card">
+                <header class="card-head">
+                  <h2>품절 위험 알림</h2>
+                  <button type="button" class="ghost" id="scan-alerts">다시 점검</button>
+                </header>
+                <ul class="list" id="alerts"></ul>
+              </article>
+              <article class="card">
+                <header class="card-head"><h2>최근 발주</h2></header>
+                <div class="table-wrap">
+                  <table class="grid compact" id="recent-orders">
+                    <thead>
+                      <tr>
+                        <th>주문번호</th>
+                        <th>상태</th>
+                        <th class="num">수량</th>
+                        <th class="num">금액</th>
+                        <th>확정 시각</th>
+                      </tr>
+                    </thead>
+                    <tbody></tbody>
+                  </table>
+                </div>
+              </article>
+            </div>
+          </section>
+
+          <!-- 매출 요약 -->
+          <section class="view" id="view-sales" hidden>
+            <div class="kpis" id="sales-kpis"></div>
+            <article class="card">
+              <header class="card-head">
+                <div>
+                  <h2>일별 매출</h2>
+                  <p class="sub" id="sales-chart-sub"></p>
+                </div>
+              </header>
+              <div class="chart" id="sales-chart"></div>
+              <details class="table-view">
+                <summary>표로 보기</summary>
+                <div class="table-wrap">
+                  <table class="grid compact" id="sales-table">
+                    <thead>
+                      <tr>
+                        <th>영업일</th>
+                        <th class="num">매출</th>
+                        <th class="num">고객 주문</th>
+                      </tr>
+                    </thead>
+                    <tbody></tbody>
+                  </table>
+                </div>
+              </details>
+            </article>
+            <div class="two">
+              <article class="card">
+                <header class="card-head"><h2>채널별 고객 주문</h2></header>
+                <div class="table-wrap">
+                  <table class="grid compact" id="channel-table">
+                    <thead>
+                      <tr>
+                        <th>채널</th>
+                        <th class="num">주문</th>
+                        <th>비중</th>
+                        <th class="num">매출</th>
+                      </tr>
+                    </thead>
+                    <tbody></tbody>
+                  </table>
+                </div>
+              </article>
+              <article class="card">
+                <header class="card-head"><h2>판매 상위 품목</h2></header>
+                <div class="table-wrap">
+                  <table class="grid compact" id="top-table">
+                    <thead>
+                      <tr>
+                        <th>품목</th>
+                        <th class="num">수량</th>
+                        <th class="num">매출</th>
+                      </tr>
+                    </thead>
+                    <tbody></tbody>
+                  </table>
+                </div>
+              </article>
+            </div>
+          </section>
+
+          <!-- 본사 HQ -->
+          <section class="view" id="view-hq" hidden>
+            <div class="kpis six" id="hq-kpis"></div>
+            <div class="hq-notice" id="hq-notice" role="alert" hidden></div>
+            <article class="card">
+              <header class="card-head">
+                <div>
+                  <h2>점포별 현황</h2>
+                  <p class="sub">읽기 전용 · <code>X-User-Role: hq_admin</code></p>
+                </div>
+                <div class="row">
+                  <button type="button" class="ghost" id="hq-as-owner">점주 권한으로 호출해 보기</button>
+                  <button type="button" id="hq-refresh">새로고침</button>
+                </div>
+              </header>
+              <div class="table-wrap">
+                <table class="grid" id="hq-table">
+                  <thead>
+                    <tr>
+                      <th>점포</th>
+                      <th>지역</th>
+                      <th class="num">최근 매출</th>
+                      <th class="num" title="전주 같은 요일 대비">전주 대비</th>
+                      <th class="num">주문</th>
+                      <th class="num" title="진행 중 발주">진행</th>
+                      <th class="num" title="확정 발주">확정</th>
+                      <th class="num" title="미확인 알림">알림</th>
+                      <th>마지막 확정</th>
+                    </tr>
+                  </thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </article>
+          </section>
+
+          <!-- API 트레이스 -->
+          <section class="view" id="view-trace" hidden>
+            <article class="card">
+              <header class="card-head">
+                <div>
+                  <h2>판단 파이프라인</h2>
+                  <p class="sub"><code>GET /api/v1/meta/pipeline</code> 이 코드에서 읽어 반환한 값</p>
+                </div>
+              </header>
+              <div class="pipeline-def" id="pipeline-def"></div>
+            </article>
+            <article class="card trace-card">
+              <header class="card-head">
+                <div>
+                  <h2>이 화면이 보낸 요청</h2>
+                  <p class="sub">행을 누르면 요청과 응답 원문이 열립니다.</p>
+                </div>
+                <button type="button" class="ghost" id="trace-clear">기록 지우기</button>
+              </header>
+              <div class="trace-split">
+                <ul class="calls" id="calls"></ul>
+                <div class="call-detail" id="call-detail"></div>
+              </div>
+            </article>
+          </section>
+        </div>
+
+        <div class="toasts" id="toasts" aria-live="assertive"></div>
+      </main>
+
+      <!-- AI 어시스턴트 -->
+      <aside class="chat" aria-labelledby="chat-title">
+        <header class="chat-head">
+          <div>
+            <h2 id="chat-title">AI 어시스턴트</h2>
+            <p id="chat-context"></p>
+          </div>
+          <button type="button" class="ghost" id="chat-clear">새 대화</button>
+        </header>
+        <div class="messages" id="messages"></div>
+        <div class="suggestions" id="suggestions"></div>
+        <form class="composer" id="composer" autocomplete="off">
+          <input id="chat-input" type="text" maxlength="500" placeholder="매출·발주·재고에 대해 물어보세요" aria-label="메시지" />
+          <button type="submit" class="primary" id="chat-send">보내기</button>
+        </form>
+      </aside>
+    </div>
+
+    <script src="app.js"></script>
+  </body>
+</html>

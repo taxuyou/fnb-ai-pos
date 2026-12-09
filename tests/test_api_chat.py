@@ -1,0 +1,216 @@
+"""Chat API: routing, the decision trace, the guardrail, and what chat must not do."""
+
+from __future__ import annotations
+
+import pytest
+from sqlalchemy import func, select
+
+from app.db.models import Order
+from tests.conftest import OWNER, STORE, http_client, running_app
+
+
+async def ask(client, message, **extra) -> dict:
+    response = await client.post(
+        "/api/v1/chat", headers=OWNER, json={"store_id": STORE, "message": message, **extra}
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize(
+    ("message", "intent", "agent"),
+    [
+        ("전월 대비 배달 주문 건수 비교해줘", "CHANNEL_ANALYSIS", "sales_agent"),
+        ("주문 건수 추이 알려줘", "TREND", "sales_agent"),
+        ("전주 대비 매출 비교해줘", "SALES_COMPARISON", "sales_agent"),
+        ("인기 메뉴 알려줘", "RANKING", "sales_agent"),
+        ("오늘 매출 어때", "DAILY_SUMMARY", "sales_agent"),
+        ("추천 주문 보여줘", "ORDER", "order_agent"),
+        ("지난주 화요일처럼 주문해줘", "order_like_reference", "order_agent"),
+        ("전주 주문안에서 냅킨만 빼고", "order_exclude_item", "order_agent"),
+        ("작년 추석 연휴 전 주문과 비교해줘", "order_compare_special", "order_agent"),
+        ("발주 필요한 품목만 알려줘", "ORDER", "order_agent"),
+        ("재고 부족한 품목 알려줘", "PRODUCTION", "production_agent"),
+        ("안녕", "GREETING", "static"),
+        ("원가 알려줘", "SENSITIVE_BLOCKED", "static"),
+    ],
+)
+async def test_each_question_reaches_its_agent_and_gets_an_answer(client, message, intent, agent):
+    body = await ask(client, message)
+    assert (body["intent"], body["source"]) == (intent, "RULE")
+    assert body["trace"]["agent"] == agent
+    assert body["answer"].strip()
+
+
+async def test_the_trace_is_complete(client):
+    body = await ask(client, "주문 건수 추이 알려줘")
+    trace = body["trace"]
+    assert set(trace) >= {
+        "query",
+        "resolved_query",
+        "steps",
+        "llm",
+        "intent",
+        "sub_intent",
+        "source",
+        "params",
+        "agent",
+        "elapsed_ms",
+    }
+    assert trace["steps"][-1] == {
+        "stage": "RULE",
+        "outcome": "match",
+        "detail": "규칙 sales.order_count_trend",
+    }
+    assert trace["params"]["metric"] == "order_count"
+    assert trace["llm"] is None
+
+
+async def test_the_same_word_is_routed_three_ways(client):
+    """'주문' as a sales metric, as a purchase order, and resolved from the page."""
+
+    count = await ask(client, "전월 대비 배달 주문 건수 비교해줘")
+    order = await ask(client, "지난주 화요일처럼 주문해줘")
+    adjust = await ask(client, "수량 좀 줄여줘", context={"current_page": "orders"})
+    assert (count["trace"]["agent"], count["source"]) == ("sales_agent", "RULE")
+    assert (order["trace"]["agent"], order["source"]) == ("order_agent", "RULE")
+    assert (adjust["intent"], adjust["sub_intent"], adjust["source"]) == (
+        "ORDER",
+        "ORDER_ADJUST",
+        "CONTEXT",
+    )
+
+
+async def test_answers_are_computed_from_the_seeded_data(client):
+    delivery = await ask(client, "전월 대비 배달 주문 건수 비교해줘")
+    channels = {row["channel"]: row for row in delivery["data"]["channels"]}
+    assert set(channels) == {"in_store", "takeout", "delivery"}
+    assert f"{channels['delivery']['order_count']:,}건" in delivery["answer"]
+
+    reference = await ask(client, "지난주 화요일처럼 주문해줘")
+    assert reference["data"]["option"]["reference_date"] == "2025-03-04"
+    assert reference["actions"][0]["type"] == "create_draft"
+
+    holiday = await ask(client, "작년 추석 연휴 전 주문과 비교해줘")
+    assert holiday["data"]["period"] == "작년 추석 연휴 전 주"
+    assert holiday["data"]["difference_pct"] > 0
+
+
+async def test_a_follow_up_uses_the_session(client):
+    first = await ask(client, "추천 주문 보여줘")
+    follow_up = await ask(client, "왜?", session_id=first["session_id"])
+    assert (follow_up["intent"], follow_up["sub_intent"], follow_up["source"]) == (
+        "ORDER",
+        "ORDER_RATIONALE",
+        "SESSION",
+    )
+    assert follow_up["trace"]["resolved_query"] == "추천 주문 보여줘"
+    assert follow_up["trace"]["steps"] == [
+        {"stage": "SESSION", "outcome": "match", "detail": "직전 의도 ORDER 승계"}
+    ]
+
+
+async def test_a_follow_up_in_another_session_does_not_inherit(client):
+    await ask(client, "추천 주문 보여줘", session_id="a")
+    other = await ask(client, "왜?", session_id="b")
+    assert other["source"] != "SESSION"
+
+
+async def test_an_agent_proposal_can_be_turned_into_a_draft(client):
+    proposal = await ask(client, "전주 주문안에서 냅킨만 빼고")
+    action = proposal["actions"][0]
+    assert "P013" not in action["quantities"]  # the napkins were removed
+    response = await client.post(
+        "/api/v1/orders/draft",
+        headers=OWNER,
+        json={
+            "store_id": STORE,
+            "option_id": action["option_id"],
+            "quantities": action["quantities"],
+        },
+    )
+    assert response.status_code == 201
+    assert response.json()["status"] == "DRAFT"
+
+
+@pytest.mark.parametrize(
+    "message", ["주문 확정해줘", "이대로 확정해줘", "그냥 발주해", "추천 주문 보여줘"]
+)
+async def test_chat_never_creates_or_confirms_an_order(app, client, message):
+    async def order_count() -> int:
+        async with app.state.session_factory() as session:
+            return await session.scalar(select(func.count(Order.id)))
+
+    before = await order_count()
+    body = await ask(client, message)
+    assert await order_count() == before
+    assert all(action["type"] != "confirm" for action in body["actions"])
+
+
+# ── LLM stage and guardrail ──────────────────────────────────────────────
+
+UNRULED = "요즘 손님 반응 어때?"
+
+
+async def test_the_mock_llm_classifies_an_unruled_question(client):
+    body = await ask(client, UNRULED)
+    assert (body["intent"], body["source"]) == ("TREND", "LLM")
+    llm = body["trace"]["llm"]
+    assert (llm["called"], llm["mode"]) == (True, "mock")
+    assert llm["guard"]["verdict"] == "PASS"
+    assert [step["stage"] for step in body["trace"]["steps"]] == [
+        "SESSION",
+        "RULE",
+        "CONTEXT",
+        "LLM",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("raw", "reason"),
+    [
+        ('{"intent": "TREND"', "invalid_json"),
+        ('{"intent": "DROP_ALL_ORDERS", "params": {}}', "intent_not_allowed"),
+        ('{"intent": "ORDER", "params": {"sql": "DROP TABLE orders"}}', "invalid_params"),
+        ('[{"intent": "ORDER"}]', "not_json_object"),
+        ('{"params": {}}', "missing_intent"),
+    ],
+)
+async def test_a_bad_llm_reply_is_blocked_and_answered_by_the_fallback(client, raw, reason):
+    body = await ask(client, UNRULED, debug={"mock_llm_reply": raw})
+    assert (body["intent"], body["source"]) == ("FAQ", "FALLBACK")
+    llm = body["trace"]["llm"]
+    assert llm["raw_output"] == raw
+    assert (llm["guard"]["verdict"], llm["guard"]["reason"]) == ("BLOCK", reason)
+    assert body["trace"]["agent"] == "static"
+
+
+async def test_the_debug_override_does_not_leak_into_the_next_request(client):
+    await ask(client, UNRULED, debug={"mock_llm_reply": "broken"})
+    assert (await ask(client, UNRULED))["source"] == "LLM"
+
+
+async def test_the_debug_override_is_refused_when_demo_tools_are_off(database_url, clock):
+    async with running_app(database_url, clock, DEMO_TOOLS=False) as app:
+        async with http_client(app) as client:
+            response = await client.post(
+                "/api/v1/chat",
+                headers=OWNER,
+                json={"store_id": STORE, "message": UNRULED, "debug": {"mock_llm_reply": "{}"}},
+            )
+            assert response.status_code == 400
+            assert response.json()["detail"]["code"] == "debug_not_available"
+
+
+# ── error responses ──────────────────────────────────────────────────────
+
+
+async def test_chat_request_validation(client):
+    async def post(body, headers=OWNER):
+        return await client.post("/api/v1/chat", headers=headers, json=body)
+
+    assert (await post({"store_id": STORE, "message": ""})).status_code == 422
+    assert (await post({"store_id": STORE, "message": "   "})).status_code == 422
+    assert (await post({"store_id": STORE, "message": "x" * 501})).status_code == 422
+    assert (await post({"store_id": "S999", "message": "안녕"})).status_code == 404
+    assert (await post({"store_id": STORE, "message": "안녕"}, headers={})).status_code == 403
