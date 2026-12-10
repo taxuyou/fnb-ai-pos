@@ -1539,7 +1539,7 @@ function toolCatalog(tools, agent) {
     : "LLM_MODE=mock: 모델을 부르지 않습니다. 고정 패턴 플래너가 아래 도구를 고르고, 도구는 실제 DB 를 조회합니다. 패턴에 없는 요청은 기존 경로가 답합니다.";
   return h("section", { class: "tool-catalog" },
     h("h3", {}, "에이전트 도구",
-      h("span", { class: "sub" }, `도구 ${tools.length}개 · 계획 최대 ${agent.max_steps}회 · 호출 최대 ${agent.max_tool_calls}회`)),
+      h("span", { class: "sub" }, `${tools.length}개 · 계획 최대 ${agent.max_steps}회 · 호출 최대 ${agent.max_tool_calls}회`)),
     h("p", {}, plannerText),
     h("p", { class: "sub" }, "주문을 만들거나 고치거나 확정하는 도구는 등록돼 있지 않습니다. 그 동작은 화면의 버튼이 보내는 별도 요청입니다."),
     h("details", {}, h("summary", {}, "등록 도구 보기"),
