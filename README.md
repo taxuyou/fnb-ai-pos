@@ -14,17 +14,23 @@
 
 데이터는 전부 가상이다(가상 점포 5곳, 일반 품목 14종, 생성된 판매 이력). API 키 없이 실행된다.
 
+화면은 네 가지이고 모두 같은 API를 호출한다. 점주 콘솔(`/pos/`), 본사 콘솔(`/hq/`), 점주 모바일(`/mobile/`)은 `frontend/`의 React 앱이고, `/demo/`는 판단 과정과 HTTP 원문을 들여다보는 트레이스·진단 콘솔이다. 세 React 화면이 어디서 왔는지는 [화면 세 가지](#화면-세-가지)에 적었다.
+
 ## 실행
 
 Docker:
 
 ```bash
-docker compose up --build
-# http://localhost:8000/demo/   데모 콘솔
-# http://localhost:8000/docs    OpenAPI
+docker compose up -d --build --wait
+# http://localhost:8000/          화면 선택
+# http://localhost:8000/pos/      점주 콘솔
+# http://localhost:8000/hq/       본사 콘솔
+# http://localhost:8000/mobile/   점주 모바일
+# http://localhost:8000/demo/     트레이스·진단 콘솔
+# http://localhost:8000/docs      OpenAPI
 ```
 
-PostgreSQL 16과 API가 뜨고, 마이그레이션과 가상 데이터 적재까지 자동으로 끝난다.
+PostgreSQL 16과 API가 뜨고, 마이그레이션과 가상 데이터 적재까지 자동으로 끝난다. 이미지를 만들 때 `frontend/`의 세 앱도 함께 빌드해 API 서버가 정적 파일로 내보낸다(첫 빌드는 5분쯤 걸린다). 포트는 `127.0.0.1`의 8000(API)과 5432(DB)를 쓰고, 이미 쓰는 중이면 `API_PORT=18000 DB_PORT=15432 docker compose up -d --build --wait`처럼 바꿔 띄운다. 끝낼 때는 `docker compose down -v`.
 
 Docker 없이(Python 3.11 이상, SQLite 사용):
 
@@ -35,15 +41,51 @@ python -m app.seed
 uvicorn app.main:app --port 8000
 ```
 
+이렇게 띄우면 API와 `/demo/`, `/docs`가 열린다. 세 React 화면은 빌드한 뒤에 나온다(Node 20 이상, Node 24에서 확인).
+
+```bash
+for app in pip-pos hq-pos pip-mobile; do (cd frontend/$app && npm ci && npm run build); done
+```
+
+서버는 `frontend/<앱>/dist`가 있으면 그것을 `/pos/`, `/hq/`, `/mobile/`로 내보내고, 없으면 그 경로에서 빌드 명령을 안내하는 503 페이지를 돌려준다. 화면을 고치면서 볼 때는 앱 폴더에서 `npm run dev`를 쓴다. 개발 서버는 `http://127.0.0.1:5301/pos/`, `:5302/hq/`, `:5303/mobile/`에 뜨고, `/api` 요청을 `VITE_PROXY_TARGET`(기본 `http://127.0.0.1:8000`)으로 넘긴다. 타입 검사는 `npm run typecheck`.
+
 `python` 명령 없이 `python3`만 있는 환경이 많다. 가상환경을 켜지 않았다면 이 문서의 `python`을 `python3`로 바꿔 실행한다.
 
 LLM은 기본이 `LLM_MODE=mock`이라 네트워크도 키도 필요 없다. 실제 모델에 연결하려면 `.env.example`을 `.env`로 복사해 `LLM_MODE=live`, `OPENAI_API_KEY`, 필요하면 `OPENAI_BASE_URL`(OpenAI 호환 엔드포인트)을 채운다. 키 없이 쓰는 로컬 서버(vLLM, Ollama 등)는 `LLM_ALLOW_EMPTY_API_KEY=true`를 함께 준다. 이 값 없이 키가 비어 있으면 LLM을 부르지 않고 시작할 때 경고 로그를 남긴다. `response_format`을 받지 않는 서버에는 `LLM_RESPONSE_FORMAT=none`을 준다(HTTP 400을 받으면 그 요청은 `response_format`을 빼고 한 번 다시 보낸다).
 
 live 모드에서는 도구도 모델이 고른다(OpenAI 호환 function calling, `tools`와 `tool_choice="auto"`). 엔드포인트가 `tools`를 받지 않아 HTTP 400을 돌려주면 그 질의는 도구 없이 기존 분류 경로로 처리한다. `LLM_ENABLE_NLG_SUMMARY=true`는 도구 결과를 모델이 2~4문장으로 요약하게 하는 선택 기능이고 기본은 꺼져 있다. mock 모드와 live 모드가 무엇이 다른지는 [도구 호출](#도구-호출) 절에 적었다.
 
+## 화면 세 가지
+
+| 화면 | 경로 | 보내는 역할 | 다루는 것 |
+| --- | --- | --- | --- |
+| 점주 콘솔 (`frontend/pip-pos`) | `/pos/` | `store_owner` | 종합 현황, 재고·품절 위험, 발주(추천안 → 초안 → 위험 점검 → 확정), 프로모션, 성과 분석, 알림, AI 대화 |
+| 본사 콘솔 (`frontend/hq-pos`) | `/hq/` | `hq_admin` | 점포 5곳의 매출 비교와 순위, 재고, 발주 현황, 알림 현황, 리포트, 본사 전용 도구로 답하는 대화 |
+| 점주 모바일 (`frontend/pip-mobile`) | `/mobile/` | `store_owner` | 한눈에 보기, 매장, 발주, 알림·할 일, 분석, 대화 (390×844 기준) |
+
+![점주 콘솔의 종합 현황: 최근 영업일 매출, 고객 주문, 열린 발주 초안, 할 일, 14일 매출 추이](docs/media/ui-pos-overview.png)
+
+화면에 나오는 수치는 전부 API 응답이다. 프로토타입에 예시로 박혀 있던 숫자는 남기지 않았다. 공개 스키마에 원천 데이터가 없는 기능(시간대별 차트, 쿠폰, 결제 수단, 알림 규칙 설정 등)은 지웠거나, 자리를 남긴 곳에는 `공개 데모 스키마 범위 밖(미연결)`이라고 적었다.
+
+![점주 콘솔의 대화 패널: 복합 질의 한 건의 답변 아래에 도구 3개의 호출 타임라인과 발주안 제안 카드가 펼쳐진 화면](docs/media/ui-pos-tool-agent.png)
+
+대화 패널은 답변마다 실행 방식 배지(`fast_path`·`tool_agent`·`legacy_classifier`·`fallback`)를 붙이고, 도구를 거친 답변에는 `trace.tool_calls`를 그대로 타임라인으로 보여 준다. 발주안 제안은 카드로 오고, `이 안으로 초안 만들기`를 눌러야 화면이 초안 생성 요청을 따로 보낸다.
+
+![점주 콘솔의 발주 관리 화면과 대화 패널: 열린 초안에 대한 수정 요청이 이전·변경·증감 표와 '이 변경 적용' 버튼으로 돌아온 상태](docs/media/ui-pos-draft-diff.png)
+
+열어 둔 초안이 있으면 "브라우니만 10개 줄여줘" 같은 요청이 변경안 카드로 돌아온다. 왼쪽 표의 수량은 아직 그대로이고, `이 변경 적용`을 누르면 화면이 `expected_version`을 붙인 `PATCH`를 보낸다. 그 사이 초안이 바뀌었으면 409를 받아 최신 초안을 다시 불러온다. 확정 뒤 30초 안에 같은 주문안을 다시 확정하면 `DUPLICATE` 안내가 뜬다.
+
+![본사 콘솔의 종합 현황: 점포 5곳의 매출 순위와 운영 상태, 오른쪽에 본사 전용 도구 2개를 호출한 대화](docs/media/ui-hq-dashboard.png)
+
+본사 콘솔은 읽기 전용이다. 대화는 `hq_admin`으로 가서 전 점포 도구 2개를 쓸 수 있고, 발주 초안 생성이나 알림 확인처럼 점주만 할 수 있는 동작을 누르면 서버가 돌려준 403 `store_owner_only`를 그대로 보여 주고 점주 콘솔로 안내한다([화면](docs/media/ui-hq-forbidden.png)). 점포 운영 상태(정상·주의·위험)는 서버 값이 아니라 화면이 미확인 알림 수와 전주 대비 매출로 매긴 표시이고, 기준은 화면에 적혀 있다.
+
+![점주 모바일의 세 화면: 한눈에 보기, 발주 초안, 대화에서 받은 초안 변경 제안](docs/media/ui-mobile.png)
+
+**누가 무엇을 만들었나.** 백엔드, 에이전트, 비식별화, 화면과 API의 연동은 이 저장소를 만든 사람이 직접 구현했다. 세 React 화면의 디자인과 컴포넌트 구조는 PoC를 함께 한 동료들이 Figma Make로 만든 프로토타입에서 왔다. 공개해도 된다는 확인을 받은 뒤 이 저장소로 옮기면서, 고객사 이름·로고·상품 사진·데이터를 가상 베이커리의 것으로 바꾸고 화면 안에 들어 있던 예시 데이터를 걷어내 위 API에 연결했다. 레이아웃과 화면 톤은 되도록 그대로 두었다. 자산의 출처와 라이선스는 [frontend/README.md](frontend/README.md)에 적었다.
+
 ## 데모로 확인하기
 
-`/demo`는 이 저장소용으로 새로 쓴 매장 운영 콘솔이다(빌드 단계·외부 라이브러리 없음). 가운데가 재고·발주 화면, 오른쪽이 에이전트 대화, 왼쪽이 메뉴다. 화면의 값은 모두 API 응답이다.
+`/demo`는 이 저장소용으로 새로 쓴 트레이스·진단 콘솔이다(빌드 단계·외부 라이브러리 없음). 위 세 화면이 운영자가 쓰는 모습이라면, 이쪽은 같은 API가 어떻게 판단했는지를 보는 곳이다. 가운데가 재고·발주 화면, 오른쪽이 에이전트 대화, 왼쪽이 메뉴다. 화면의 값은 모두 API 응답이다.
 
 - 답변마다 아래에 판단 근거가 한 줄로 붙는다(`RULE · ORDER_RECOMMEND · 40ms`, `GUARDRAIL BLOCK · intent_not_allowed → FALLBACK`). 누르면 지나온 단계, 함께 맞은 규칙 후보, 규칙·프롬프트 버전, 단계별 소요 시간, 적용하지 않은 조건, 그 호출의 HTTP 요청과 응답 JSON 원문이 펼쳐진다.
 - 에이전트의 제안은 버튼으로 온다. 누르면 가운데 화면에 초안이 생기고, 수량을 고치고 위험을 재계산한 뒤 사람이 확정한다.
@@ -337,9 +379,13 @@ stateDiagram-v2
 | GET | `/api/v1/stores/{id}/products` · `/inventory` · `/alerts` | 품목, 재고·안전재고·소진 예상, 알림 |
 | GET | `/api/v1/stores/{id}/sales/summary` · `/sales/overview` | 최근 영업일 요약, 최근 7–28일의 일별 매출·채널·상위 품목 |
 | POST | `/api/v1/stores/{id}/alerts/scan`, `/api/v1/alerts/{id}/ack` | 품절 위험 점검, 알림 확인 |
+| GET | `/api/v1/stores/{id}/reports/{report}` | 읽기 전용 리포트 7종(`sales-comparison` · `channels` · `sales-trend` · `product-ranking` · `waste` · `inventory-cover` · `holiday-comparison`). 대화의 조회 도구와 같은 코드가 계산한다 |
+| GET | `/api/v1/events` | 프로모션·행사 일정(`from`, `to`로 기간 지정) |
 | GET | `/api/hq/summary`, `/api/hq/stores` | 본사용 전 점포 요약(읽기 전용) |
+| GET | `/api/hq/reports/{report}` · `/api/hq/alerts` · `/api/hq/orders` | 본사용 전 점포 요약·순위(`summary` · `store-ranking`), 알림 목록, 발주 목록(읽기 전용) |
 | GET | `/api/v1/meta/pipeline` | 분류 단계, 규칙, 허용 intent, 상태 전이, 등록 도구(이름·설명·역할·`read_only`)와 호출 상한을 코드에서 읽어 그대로 반환 |
 | GET | `/health` | 상태, DB 종류, LLM 모드 |
+| GET | `/`, `/pos/`, `/hq/`, `/mobile/`, `/demo/` | 화면 선택 페이지와 화면 네 가지(정적 파일) |
 
 서버를 띄우면 `/docs`에서 같은 목록을 OpenAPI 문서로 볼 수 있다([화면](docs/media/swagger-docs.png)).
 
@@ -351,7 +397,7 @@ stateDiagram-v2
 pytest
 ```
 
-943개. SQLite에서 약 50초, Docker의 PostgreSQL 16에서 약 8분 30초에 모두 통과한다(2026-12-10 기준).
+996개. SQLite에서 약 50초, Docker의 PostgreSQL 16에서 약 9분 30초에 모두 통과한다(2026-12-10 기준).
 
 | 파일 | 다루는 것 |
 | --- | --- |
@@ -374,8 +420,13 @@ pytest
 | `test_tool_composer.py` · `test_grounded_nlg.py` | 도구 결과로 만드는 답변 문장, 숫자 근거 검증과 되돌림 사유 |
 | `test_agent_eval.py` · `test_demo_static.py` | 평가 스크립트의 채점과 출력, 데모 정적 파일의 DOM 삽입 금지와 가이드 구성 |
 | `test_demo_walkthrough.py` | 시연 스크립트의 다섯 시나리오 |
+| `test_reports_api.py` | 리포트 응답이 같은 도구를 직접 부른 결과와 같은 것, 허용 목록 밖 리포트 404, 잘못된 인자 422, 역할·점포 검사, 호출 앞뒤로 주문·알림·대화 행이 그대로인 것 |
+| `test_hq_feeds.py` | 본사 알림·발주 목록의 필터·정렬·상한과 점주 권한 403, 행사 일정의 기간 필터 |
+| `test_ui_static.py` | 빌드된 화면과 하위 경로 서빙, 빌드 폴더 밖 파일 차단, 빌드 전 안내, 화면 선택 페이지 |
 
 테스트는 매번 새로 만든 DB에서 돌고 네트워크와 API 키를 쓰지 않는다. 기본은 SQLite이고, `TEST_DATABASE_URL`을 주면 같은 테스트를 PostgreSQL에서 실행한다.
+
+세 React 화면에는 단위 테스트가 없다. 앱마다 `npm run typecheck`와 `npm run build`가 오류 없이 끝나는 것, 그리고 Docker로 띄운 화면을 헤드리스 브라우저로 조작했을 때 콘솔 오류와 예상 밖의 4xx·5xx 응답이 없는 것까지 확인했다.
 
 ### 에이전트 평가 스크립트
 
@@ -408,25 +459,31 @@ app/
   workflows/       order_approval.py · confirm_guard.py
   agents/          order_agent.py(발주) · sales_agent.py(매출) · production_agent.py(재고·생산) · periods.py(기간)
                    tools.py(도구 등록) · tool_schemas.py(입출력 스키마) · tool_handlers*.py(도구 구현)
-  api/             chat · orders · stores · hq · meta
+  api/             chat · orders · stores · hq · meta · reports(읽기 전용 리포트) · events
+  ui.py            빌드된 화면 세 개와 화면 선택 페이지 서빙
   services/llm.py  mock 게이트웨이와 OpenAI 호환 게이트웨이
   db/ · repositories/ · seed.py
-  demo/static/     데모 콘솔 (HTML · CSS · JS)
+  demo/static/     트레이스·진단 콘솔 (HTML · CSS · JS)
+frontend/          React 18 · Vite · Tailwind · TypeScript
+  pip-pos/         점주 콘솔 → /pos/
+  hq-pos/          본사 콘솔 → /hq/
+  pip-mobile/      점주 모바일 → /mobile/
 alembic/           PostgreSQL 마이그레이션 (0001 초기 스키마 · 0002 주문 version·기준선 출처, 대화 조건 저장)
-scripts/           demo_walkthrough.py · run_agent_eval.py · capture_demo_media.sh · capture_cli_media.sh
+scripts/           demo_walkthrough.py · run_agent_eval.py · capture_demo_media.sh · capture_ui_media.sh · capture_cli_media.sh
 tests/
 ```
 
-이 문서의 이미지는 두 스크립트가 실행 중인 서버에서 다시 만든다(Docker 필요). `scripts/capture_demo_media.sh`는 헤드리스 브라우저로 `/demo`를 직접 조작해 GIF와 화면 캡처 4장을 찍고, `scripts/capture_cli_media.sh`는 walkthrough 시나리오 3과 pytest를 실행해 터미널 출력을 이미지로 만들고(walkthrough는 첫 단계와 요약만 싣고 생략한 줄 수를 표기), `/docs` 화면도 함께 찍는다.
+이 문서의 이미지는 세 스크립트가 실행 중인 서버에서 다시 만든다(Docker 필요). `scripts/capture_demo_media.sh`는 헤드리스 브라우저로 `/demo`를 직접 조작해 GIF와 화면 캡처 4장을 찍고, `scripts/capture_ui_media.sh`는 같은 방식으로 세 React 화면을 조작해 6장을 찍고, `scripts/capture_cli_media.sh`는 walkthrough 시나리오 3과 pytest를 실행해 터미널 출력을 이미지로 만들고(walkthrough는 첫 단계와 요약만 싣고 생략한 줄 수를 표기), `/docs` 화면도 함께 찍는다.
 
 ## 범위와 한계
 
-이 저장소는 F&B 매장용 POS 에이전트 PoC의 백엔드에서 **발췌해 재구성한 공개 버전**이다. PoC를 그대로 옮긴 것이 아니다.
+이 저장소는 F&B 매장용 POS 에이전트 PoC에서 **발췌해 재구성한 공개 버전**이다. 백엔드는 다시 썼고 화면은 비식별화해 옮겼다. PoC를 그대로 옮긴 것이 아니다.
 
 - **데이터.** PoC는 고객사 데이터 위에서 동작했다. 공개 버전은 그 데이터와 스키마를 쓰지 않고, 중립 스키마와 생성된 가상 데이터로 다시 만들었다.
 - **가져온 것.** 규칙 우선 의도 분류, 같은 요일 판매량 기반 추천 3안, 80%·130% 위험 기준, 초안 → 위험 재계산 → 확정 흐름, 30초 중복 확정 방지라는 설계.
-- **다시 쓴 것.** 초안은 PoC에서 프로세스 메모리에 있었고, 여기서는 DB 테이블과 상태 컬럼으로 옮겼다. 분류 과정은 단계가 명시된 파이프라인과 `trace`로 다시 썼다. 본사용 API는 가상 스키마 위의 최소 요약 2개만 새로 만들었다.
-- **뺀 것.** PoC의 화면(다른 사람이 만든 프런트엔드), 고객사 데이터 분석 쿼리, 이미지. `/demo`는 이 저장소를 위해 새로 쓴 것이다.
+- **다시 쓴 것.** 초안은 PoC에서 프로세스 메모리에 있었고, 여기서는 DB 테이블과 상태 컬럼으로 옮겼다. 분류 과정은 단계가 명시된 파이프라인과 `trace`로 다시 썼다. 본사용 API와 화면용 리포트 API는 가상 스키마 위에 읽기 전용으로 새로 만들었다.
+- **화면.** 세 React 화면은 동료들이 만든 PoC 프로토타입을 비식별화해 옮기고 이 저장소의 API에 연결한 것이다([화면 세 가지](#화면-세-가지)). `/demo`는 이 저장소를 위해 새로 쓴 것이다.
+- **뺀 것.** 고객사 데이터 분석 쿼리, 로고·상품 사진 같은 PoC의 이미지 전부, 그리고 공개 스키마에 원천 데이터가 없는 화면 기능.
 - **LLM의 역할.** PoC는 답변 문장 생성에도 LLM을 썼다. 공개 버전은 의도 분류의 마지막 수단과 live 모드의 도구 선택에 쓰고, 답변은 조회한 수치로 만든다(모델 요약은 켰을 때만, 숫자 검증을 통과한 경우에만 쓴다).
 
 재구성하면서 PoC 코드에 있던 경계 결함 세 가지를 고쳤다. 아래는 PoC가 아니라 공개 버전에서 한 수정이다.
@@ -451,4 +508,4 @@ tests/
 
 ## 라이선스
 
-MIT. 전문은 [LICENSE](LICENSE)에 있다.
+MIT. 전문은 [LICENSE](LICENSE)에 있다. `frontend/`의 아이콘과 빌드에 들어가는 글꼴처럼 다른 곳에서 온 자산의 고지는 [frontend/THIRD-PARTY-NOTICES.md](frontend/THIRD-PARTY-NOTICES.md)에 있다.
