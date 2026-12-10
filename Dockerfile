@@ -1,3 +1,32 @@
+# --- UI builds -------------------------------------------------------------
+# Each console is built in its own stage, so the three builds run in parallel
+# and a change in one app does not rebuild the others. Only the static output
+# (dist/) reaches the final image; Node and node_modules do not.
+FROM node:24-slim AS ui-base
+ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
+    NPM_CONFIG_FUND=false \
+    NPM_CONFIG_AUDIT=false
+WORKDIR /ui
+
+FROM ui-base AS ui-pos
+COPY frontend/pip-pos/package.json frontend/pip-pos/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci
+COPY frontend/pip-pos ./
+RUN npm run build
+
+FROM ui-base AS ui-hq
+COPY frontend/hq-pos/package.json frontend/hq-pos/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci
+COPY frontend/hq-pos ./
+RUN npm run build
+
+FROM ui-base AS ui-mobile
+COPY frontend/pip-mobile/package.json frontend/pip-mobile/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci
+COPY frontend/pip-mobile ./
+RUN npm run build
+
+# --- API -------------------------------------------------------------------
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -20,6 +49,12 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 COPY alembic.ini ./
 COPY alembic ./alembic
+
+# The built consoles, served by the API at /pos/, /hq/ and /mobile/.
+COPY --from=ui-pos /ui/dist /srv/ui/pos
+COPY --from=ui-hq /ui/dist /srv/ui/hq
+COPY --from=ui-mobile /ui/dist /srv/ui/mobile
+ENV UI_DIST_ROOT=/srv/ui
 
 USER app
 EXPOSE 8000

@@ -1,6 +1,7 @@
-# Local demo stack: PostgreSQL + the API (which also serves the /demo console).
+# Local demo stack: PostgreSQL + the API. The API image also builds and serves
+# the three consoles (/pos/, /hq/, /mobile/) and the /demo trace console.
 #
-#   docker compose up --build
+#   docker compose up -d --build --wait
 #
 # Every value has a default, so no .env file is needed. To change one, copy
 # .env.example to .env. The database account below is a throwaway default for

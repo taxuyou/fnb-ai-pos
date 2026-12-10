@@ -1,5 +1,6 @@
 # Keep the build context small and keep local secrets out of the image.
-# The Dockerfile copies only pyproject.toml, app/, alembic.ini and alembic/.
+# The Dockerfile copies only pyproject.toml, app/, alembic.ini, alembic/ and
+# the three UI sources under frontend/ (built inside the image).
 # Unlike .gitignore, a pattern here matches from the context root, so
 # anything that can appear in a subdirectory is written with a leading **/.
 
@@ -22,6 +23,11 @@ htmlcov
 *.egg-info
 build
 dist
+
+# UI dependencies and local build output (the image runs its own npm ci + build)
+**/node_modules
+frontend/*/dist
+frontend/*/.vite
 
 # Virtual environments
 .venv
