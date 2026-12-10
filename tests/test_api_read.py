@@ -205,9 +205,10 @@ async def test_actor_user_id_has_a_40_character_limit(client):
 
 
 async def test_the_demo_console_is_served(client):
+    # The root is a landing page that links to every console, the demo included.
     root = await client.get("/")
-    assert root.status_code == 307
-    assert root.headers["location"] == "/demo/"
+    assert root.status_code == 200
+    assert 'href="/demo/"' in root.text
     page = await client.get("/demo/")
     assert page.status_code == 200
     assert "text/html" in page.headers["content-type"]

@@ -24,7 +24,7 @@ from app.repositories import catalog, sales
 router = APIRouter(prefix="/api/v1", tags=["stores"])
 
 
-def _alert_view(alert: Alert) -> dict[str, Any]:
+def alert_view(alert: Alert) -> dict[str, Any]:
     return {
         "id": alert.id,
         "store_id": alert.store_id,
@@ -122,7 +122,7 @@ async def list_alerts(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     alerts = await catalog.list_alerts(session, store.id, status=status)
-    return {"store_id": store.id, "alerts": [_alert_view(alert) for alert in alerts]}
+    return {"store_id": store.id, "alerts": [alert_view(alert) for alert in alerts]}
 
 
 @router.post("/stores/{store_id}/alerts/scan")
@@ -136,7 +136,7 @@ async def scan_alerts(
 
     created = await request.app.state.production_agent.scan_and_alert(session, store.id)
     await session.commit()
-    return {"store_id": store.id, "created": [_alert_view(alert) for alert in created]}
+    return {"store_id": store.id, "created": [alert_view(alert) for alert in created]}
 
 
 @router.post("/alerts/{alert_id}/ack")
@@ -160,7 +160,7 @@ async def acknowledge_alert(
     alert.acknowledged_at = datetime.now(UTC)
     alert.acknowledged_by = actor.user_id
     await session.commit()
-    return _alert_view(alert)
+    return alert_view(alert)
 
 
 @router.get("/stores/{store_id}/sales/summary")

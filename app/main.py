@@ -9,14 +9,13 @@ from pathlib import Path
 import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.agents.order_agent import OrderAgent
 from app.agents.production_agent import ProductionAgent
 from app.agents.sales_agent import SalesAgent
 from app.agents.tools import build_registry
-from app.api import chat, hq, meta, orders, stores
+from app.api import chat, events, hq, meta, orders, reports, stores
 from app.config import Settings, get_settings
 from app.db.session import create_engine, create_schema, create_session_factory
 from app.orchestration.grounded_nlg import GroundedNlg
@@ -26,6 +25,7 @@ from app.orchestration.tool_composer import compose_reply, summarize_result
 from app.orchestration.tool_orchestrator import BoundedToolOrchestrator, LiveToolPlanner
 from app.orchestration.tool_planner import MockToolPlanner
 from app.services.llm import OpenAICompatGateway, build_llm_gateway
+from app.ui import mount_ui
 from app.workflows.confirm_guard import DuplicateConfirmGuard
 from app.workflows.order_approval import OrderApprovalService
 
@@ -102,13 +102,10 @@ def create_app(
             allow_headers=["*"],
         )
 
-    for module in (meta, stores, orders, chat, hq):
+    for module in (meta, stores, orders, chat, hq, reports, events):
         app.include_router(module.router)
 
-    @app.get("/", include_in_schema=False)
-    async def root() -> RedirectResponse:
-        return RedirectResponse(url="/demo/")
-
+    mount_ui(app, settings.ui_dist_root)
     if DEMO_DIR.is_dir():
         app.mount("/demo", StaticFiles(directory=DEMO_DIR, html=True), name="demo")
     return app

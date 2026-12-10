@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     # a scripted mock-LLM reply per chat request and a simulated save failure
     # on confirm. Turn off outside a demo.
     demo_tools: bool = Field(default=True, alias="DEMO_TOOLS")
+    ui_dist_root: str | None = Field(default=None, alias="UI_DIST_ROOT")
 
     cors_origins: str = Field(default="", alias="CORS_ORIGINS")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
